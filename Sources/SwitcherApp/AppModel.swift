@@ -553,6 +553,20 @@ final class AppModel {
             if createdNow { coreQueue.async { try? cli.discardUnsignedIn(p, keychain: keychain) } }
             return
         }
+        if p.kind.signInNeedsTerminal {
+            // No background run: its input would be closed and the sign-in would fail at the
+            // authorization-code prompt. Terminal runs `switcher cli login`, which also removes an
+            // account that was just added and never signed in.
+            if !openSignIn(p.kind, name: p.name, loginCommand: p.kind.loginCommand(p), createdNow: createdNow), createdNow {
+                coreQueue.async {
+                    try? cli.discardUnsignedIn(p, keychain: keychain)
+                    let boards = Self.readCLI(cli, keychain)
+                    let seq = seqBox.next()
+                    Task { @MainActor in self.setCLI(boards, seq: seq) }
+                }
+            }
+            return
+        }
         let token = UUID()
         cliSignInTokens[p.kind] = token
         cliLoginRuns[p.kind] = nil

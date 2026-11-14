@@ -63,6 +63,13 @@ import Testing
         #expect(CLIEnv(home: "/").home == "/")
     }
 
+    @Test func onlyAgySignInNeedsATerminal() {
+        // agy reads its authorization code from standard input; a background run would fail at once.
+        #expect(CLIKind.agy.signInNeedsTerminal)
+        #expect(!CLIKind.claude.signInNeedsTerminal)
+        #expect(!CLIKind.codex.signInNeedsTerminal)
+    }
+
     @Test func loginCommandsQuoteThePath() {
         let p = CLIProfile(kind: .claude, name: "o'k", path: "/h/o'k", isDefault: false)
         #expect(CLIKind.claude.loginCommand(p) == "CLAUDE_CONFIG_DIR='/h/o'\\''k' claude auth login")
