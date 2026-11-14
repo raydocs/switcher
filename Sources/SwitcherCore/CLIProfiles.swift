@@ -56,11 +56,11 @@ public enum CLIKind: String, CaseIterable, Codable, Sendable, Identifiable {
         }
     }
 
-    /// Whether the CLI's sign-in needs a terminal. `agy` prints an authorization URL and then reads the
-    /// authorization code from standard input, so run in the background (input closed) it fails at
-    /// once with "failed to read authorization code from stdin". Claude Code and Codex finish in the
-    /// browser by themselves.
-    public var signInNeedsTerminal: Bool { self == .agy }
+    /// Whether the CLI's sign-in prints an authorization URL and then reads the authorization code
+    /// from its input (agy), instead of finishing in the browser by itself. Run with its input
+    /// closed it fails at once ("failed to read authorization code from stdin"), so the app keeps
+    /// the input open and passes on the code the user pastes.
+    public var signInReadsCode: Bool { self == .agy }
 
     /// The command to sign a profile in, as the user types it.
     public func loginCommand(_ profile: CLIProfile) -> String {

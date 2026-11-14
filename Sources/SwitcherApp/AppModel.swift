@@ -60,6 +60,10 @@ final class AppModel {
     private(set) var cliSignInCreatedNow: Set<CLIKind> = []
     /// True while the background sign-in process is still live and can be handed off to Terminal.
     private(set) var cliCanHandoff: Set<CLIKind> = []
+    /// The authorization address agy printed for the sign-in that is running (opened in the browser),
+    /// and whether the pasted code was already handed over.
+    private(set) var cliAuthURL: [CLIKind: URL] = [:]
+    private(set) var cliAuthCodeSent: Set<CLIKind> = []
     /// True once "Install" has run here: what is left is to open a new terminal.
     private(set) var cliJustInstalled = false
     var banner: Banner?
@@ -529,6 +533,35 @@ final class AppModel {
         }
     }
 
+    /// agy prints an authorization address and then waits for the code: open the address in the
+    /// browser as soon as it shows up (give up looking after about a minute).
+    private func watchForCLIAuthURL(_ kind: CLIKind, run: CLILoginRun, token: UUID) {
+        Task { @MainActor in
+            for _ in 0..<200 {
+                guard self.cliSignInTokens[kind] == token, self.cliLoginRuns[kind] === run else { return }
+                if let url = run.authorizationURL {
+                    self.cliAuthURL[kind] = url
+                    NSWorkspace.shared.open(url)
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+        }
+    }
+
+    /// Hand the code the user pasted to the sign-in that is running. False when it is not usable.
+    @discardableResult
+    func submitCLIAuthCode(_ kind: CLIKind, _ pasted: String) -> Bool {
+        guard let run = cliLoginRuns[kind], !cliAuthCodeSent.contains(kind),
+              run.submitAuthorizationCode(pasted) else { return false }
+        cliAuthCodeSent.insert(kind)
+        return true
+    }
+
+    func reopenCLIAuthURL(_ kind: CLIKind) {
+        if let url = cliAuthURL[kind] { NSWorkspace.shared.open(url) }
+    }
+
     /// The sign-in that is running, in Terminal instead (when the browser flow does not work here).
     func continueCLISignInInTerminal(_ kind: CLIKind) {
         guard let name = cliSigningIn[kind], let run = cliLoginRuns[kind] else { return }
@@ -553,26 +586,14 @@ final class AppModel {
             if createdNow { coreQueue.async { try? cli.discardUnsignedIn(p, keychain: keychain) } }
             return
         }
-        if p.kind.signInNeedsTerminal {
-            // No background run: its input would be closed and the sign-in would fail at the
-            // authorization-code prompt. Terminal runs `switcher cli login`, which also removes an
-            // account that was just added and never signed in.
-            if !openSignIn(p.kind, name: p.name, loginCommand: p.kind.loginCommand(p), createdNow: createdNow), createdNow {
-                coreQueue.async {
-                    try? cli.discardUnsignedIn(p, keychain: keychain)
-                    let boards = Self.readCLI(cli, keychain)
-                    let seq = seqBox.next()
-                    Task { @MainActor in self.setCLI(boards, seq: seq) }
-                }
-            }
-            return
-        }
         let token = UUID()
         cliSignInTokens[p.kind] = token
         cliLoginRuns[p.kind] = nil
         cliCanHandoff.remove(p.kind)
         cliCancelled.remove(p.kind)
         cliHandoff[p.kind] = nil
+        cliAuthURL[p.kind] = nil
+        cliAuthCodeSent.remove(p.kind)
         cliSigningIn[p.kind] = p.name
         if createdNow {
             cliSignInCreatedNow.insert(p.kind)
@@ -640,6 +661,7 @@ final class AppModel {
                     if let (boards, seq) = started.initialBoards { self.setCLI(boards, seq: seq) }
                     self.cliLoginRuns[p.kind] = run
                     self.cliCanHandoff.insert(p.kind)
+                    if p.kind.signInReadsCode { self.watchForCLIAuthURL(p.kind, run: run, token: token) }
                     if self.cliCancelled.contains(p.kind) {
                         DispatchQueue.global(qos: .userInitiated).async { run.cancel() }
                     }

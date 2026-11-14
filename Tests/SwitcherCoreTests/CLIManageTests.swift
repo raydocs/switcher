@@ -197,6 +197,52 @@ import Testing
         #expect(!FS.exists(URL(fileURLWithPath: p2.path + "/antigravity-cli/antigravity-oauth-token")))
     }
 
+    @Test func agyLoginShowsItsURLAndTakesThePastedCode() throws {
+        let box = CLIBox()
+        let profiles = CLIProfiles(env: box.env)
+        let p = try profiles.add(.agy, name: "work")
+        // Like the real agy: prints a URL, then reads the authorization code from its input.
+        let fake = box.top + "/agy"
+        box.write(fake, """
+        #!/bin/sh
+        printf 'Please visit the following URL to authorize the application:\\n\\nhttps://accounts.google.com/o/oauth2/auth?state=s1\\n\\nEnter the authorization code:\\n'
+        IFS= read -r code || { echo 'Authentication failed: failed to read authorization code from stdin: EOF'; exit 1; }
+        [ "$code" = "4/0Agood" ] || { echo 'Authentication failed: invalid_grant'; exit 1; }
+        printf '{"token":{"access_token":"a","refresh_token":"r-agy"},"id_token_email":"agy@example.com"}' > "$HOME/.gemini/jetski-standalone-oauth-token"
+
+        """, mode: 0o755)
+        let run = CLILoginRun(profile: p, binary: fake, workingDirectory: box.home,
+                              baseEnvironment: ["HOME": box.home, "PATH": "/usr/bin:/bin"])
+        try run.start()
+        var url: URL?
+        for _ in 0..<100 where url == nil { url = run.authorizationURL; if url == nil { usleep(50_000) } }
+        #expect(url?.host == "accounts.google.com")
+        #expect(!run.submitAuthorizationCode("two words"))
+        #expect(run.submitAuthorizationCode("  4/0Agood\n"))
+        #expect(!run.submitAuthorizationCode("4/0Agood"), "only the first code counts")
+        #expect(run.wait() == 0)
+        #expect(profiles.signIn(p, keychain: MemoryCLIKeychain()).state == .signedIn)
+
+        // A wrong code ends in a failure that carries agy's own message.
+        let p2 = try profiles.add(.agy, name: "wrong")
+        let run2 = CLILoginRun(profile: p2, binary: fake, workingDirectory: box.home,
+                               baseEnvironment: ["HOME": box.home, "PATH": "/usr/bin:/bin"])
+        try run2.start()
+        for _ in 0..<100 where run2.authorizationURL == nil { usleep(50_000) }
+        #expect(run2.submitAuthorizationCode("4/0Abad"))
+        #expect(run2.wait() == 1)
+        #expect(run2.output().contains("invalid_grant"))
+        #expect(profiles.signIn(p2, keychain: MemoryCLIKeychain()).state == .signedOut)
+
+        // Never answered, and cancelled: input is closed, so it ends instead of hanging.
+        let p3 = try profiles.add(.agy, name: "never")
+        let run3 = CLILoginRun(profile: p3, binary: fake, workingDirectory: box.home,
+                               baseEnvironment: ["HOME": box.home, "PATH": "/usr/bin:/bin"])
+        try run3.start()
+        run3.cancel(grace: 1)
+        #expect(!run3.isRunning)
+    }
+
     @Test func agyReloginPromotionFailureSurfacesNonZeroInsteadOfMaskingOldToken() throws {
         let box = CLIBox()
         let profiles = CLIProfiles(env: box.env)

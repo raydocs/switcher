@@ -883,24 +883,66 @@ struct CommandBox: View {
 // MARK: Adding an account
 
 /// While the CLI's own sign-in runs in the background: the browser is open, finish there.
+/// agy also asks for the authorization code the page shows: it is pasted here.
 struct CLISigningInCard: View {
     let model: AppModel
     let kind: CLIKind
     @Environment(\.staticRender) private var staticRender
+    @State private var code = ""
+
+    private var asksForCode: Bool { kind.signInReadsCode }
+    private var codeSent: Bool { model.cliAuthCodeSent.contains(kind) }
+    private var hasURL: Bool { model.cliAuthURL[kind] != nil }
+
+    private var title: String {
+        if asksForCode && codeSent { return L.t("Checking the code…", "正在验证授权码…") }
+        if asksForCode && !hasURL && !staticRender { return L.t("Getting the sign-in page…", "正在获取登录页面…") }
+        if asksForCode { return L.t("Paste the code from the browser", "粘贴浏览器里的授权码") }
+        return L.t("Waiting for the browser…", "等待浏览器…")
+    }
+
+    private var detail: String {
+        if asksForCode {
+            return L.t("Sign in and allow access in the browser window that opened. The page then shows a code: copy it and paste it here.",
+                       "在打开的浏览器窗口里登录并允许访问，页面会显示一个授权码：复制后粘贴到这里。")
+        }
+        return L.t("Sign in to the \(kind.displayName) account you want in the browser window that opened. It shows up here when you are done.",
+                   "在打开的浏览器窗口里登录想添加的 \(kind.displayName) 账号，完成后会出现在这里。")
+    }
+
+    private func submit() {
+        if model.submitCLIAuthCode(kind, code) { code = "" }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Spinner(size: 12)
-                Text(L.t("Waiting for the browser…", "等待浏览器…"))
+                Text(title)
                     .font(.body.weight(.semibold))
             }
-            Text(L.t("Sign in to the \(kind.displayName) account you want in the browser window that opened. It shows up here when you are done.",
-                     "在打开的浏览器窗口里登录想添加的 \(kind.displayName) 账号，完成后会出现在这里。"))
+            Text(detail)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if asksForCode && !codeSent {
+                HStack(spacing: 6) {
+                    TextField(L.t("Authorization code", "授权码"), text: $code)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(submit)
+                        .disabled(!hasURL && !staticRender)
+                    Button(L.t("Submit", "提交"), action: submit)
+                        .buttonStyle(SoftButtonStyle(compact: true))
+                        .disabled(CLILoginRun.normalizedAuthorizationCode(code) == nil)
+                }
+            }
             HStack(spacing: 6) {
+                if asksForCode && !codeSent {
+                    Button(L.t("Open the Page Again", "重新打开网页")) { model.reopenCLIAuthURL(kind) }
+                        .buttonStyle(QuietButtonStyle())
+                        .disabled(!hasURL && !staticRender)
+                        .font(.subheadline)
+                }
                 Button(L.t("Use Terminal Instead", "改用终端")) { model.continueCLISignInInTerminal(kind) }
                     .buttonStyle(QuietButtonStyle())
                     .disabled(!model.cliCanHandoff.contains(kind) && !staticRender)

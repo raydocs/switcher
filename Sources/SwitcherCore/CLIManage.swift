@@ -92,6 +92,8 @@ public final class CLILoginRun: @unchecked Sendable {
     private let lock = NSLock()
     private var buffer = Data()
     private var pipe: Pipe?
+    private var inputPipe: Pipe?
+    private var codeSent = false
     private var agyLoginStage: String?
     private var finalized = false
     private var finalizeError: String?
@@ -269,7 +271,14 @@ public final class CLILoginRun: @unchecked Sendable {
             process.environment = env
         }
         let out = Pipe()
-        process.standardInput = FileHandle.nullDevice
+        if profile.kind.signInReadsCode, isLoginRun {
+            // agy prints an authorization URL and reads the code from its input; keep that open.
+            let input = Pipe()
+            inputPipe = input
+            process.standardInput = input
+        } else {
+            process.standardInput = FileHandle.nullDevice
+        }
         process.standardOutput = out
         process.standardError = out
         // Never wait for end-of-file: a process started elsewhere at the same moment can inherit
@@ -378,6 +387,54 @@ public final class CLILoginRun: @unchecked Sendable {
         while process.isRunning, Date() < deadline { usleep(20_000) }
         process.terminateAndWait(grace: 1)
         finishAfterExit(succeeded: false)
+    }
+
+    /// The authorization URL agy printed (nil until it has, or for CLIs that open the browser themselves).
+    public var authorizationURL: URL? {
+        Self.authorizationURL(in: output())
+    }
+
+    /// The first Google authorization URL in `text`.
+    public static func authorizationURL(in text: String) -> URL? {
+        let plain = text.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression)
+        for token in plain.split(whereSeparator: { $0.isWhitespace }) {
+            let t = String(token)
+            guard t.hasPrefix("https://accounts.google.com/"), let url = URL(string: t),
+                  url.scheme == "https", url.host == "accounts.google.com" else { continue }
+            return url
+        }
+        return nil
+    }
+
+    /// What the user pasted, as the code agy asks for: either the code itself or the whole
+    /// callback address that carries `code=`. nil when it is empty or has whitespace inside.
+    public static func normalizedAuthorizationCode(_ pasted: String) -> String? {
+        let t = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return nil }
+        if let comps = URLComponents(string: t), comps.scheme != nil,
+           let code = comps.queryItems?.first(where: { $0.name == "code" })?.value, !code.isEmpty {
+            return code
+        }
+        return t.contains(where: { $0.isWhitespace }) ? nil : t
+    }
+
+    /// Hand the authorization code to agy. True when it was written; only the first call counts.
+    @discardableResult
+    public func submitAuthorizationCode(_ pasted: String) -> Bool {
+        guard let code = Self.normalizedAuthorizationCode(pasted) else { return false }
+        let handle: FileHandle? = lock.withLock {
+            guard !codeSent, process.isRunning, let input = inputPipe else { return nil }
+            codeSent = true
+            return input.fileHandleForWriting
+        }
+        guard let handle else { return false }
+        do {
+            try handle.write(contentsOf: Data((code + "\n").utf8))
+            try? handle.close()
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// The last of what the CLI printed, for an error message.

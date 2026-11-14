@@ -63,11 +63,27 @@ import Testing
         #expect(CLIEnv(home: "/").home == "/")
     }
 
-    @Test func onlyAgySignInNeedsATerminal() {
-        // agy reads its authorization code from standard input; a background run would fail at once.
-        #expect(CLIKind.agy.signInNeedsTerminal)
-        #expect(!CLIKind.claude.signInNeedsTerminal)
-        #expect(!CLIKind.codex.signInNeedsTerminal)
+    @Test func onlyAgySignInReadsACode() {
+        // agy reads its authorization code from its input; the others finish in the browser.
+        #expect(CLIKind.agy.signInReadsCode)
+        #expect(!CLIKind.claude.signInReadsCode)
+        #expect(!CLIKind.codex.signInReadsCode)
+    }
+
+    @Test func authorizationURLIsFoundInAgyOutput() {
+        let out = "\u{1B}[1mPlease visit the following URL to authorize the application:\u{1B}[0m\n\n\u{1B}[34mhttps://accounts.google.com/o/oauth2/auth?client_id=x&state=y\u{1B}[0m\n\nEnter the authorization code:\n"
+        let url = CLILoginRun.authorizationURL(in: out)
+        #expect(url?.host == "accounts.google.com")
+        #expect(url?.absoluteString.hasSuffix("state=y") == true)
+        #expect(CLILoginRun.authorizationURL(in: "Please wait…") == nil)
+        #expect(CLILoginRun.authorizationURL(in: "see https://evil.example/https://accounts.google.com/x") == nil)
+    }
+
+    @Test func pastedAuthorizationCodeIsNormalized() {
+        #expect(CLILoginRun.normalizedAuthorizationCode("  4/0Abc_d-e \n") == "4/0Abc_d-e")
+        #expect(CLILoginRun.normalizedAuthorizationCode("https://antigravity.google/oauth-callback?state=s&code=4%2F0Abc&scope=x") == "4/0Abc")
+        #expect(CLILoginRun.normalizedAuthorizationCode("") == nil)
+        #expect(CLILoginRun.normalizedAuthorizationCode("two words") == nil)
     }
 
     @Test func loginCommandsQuoteThePath() {
