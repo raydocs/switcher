@@ -1,11 +1,11 @@
 import SwiftUI
 import SwitcherCore
 
-// Claude Code and Codex in the terminal, under the desktop apps in the popover. Choosing an account
-// here only changes which one new `claude` / `codex` processes use: nothing quits, running sessions
-// keep theirs, and the desktop apps are never touched.
+// Claude Code, Codex and Antigravity CLI in the terminal, under the desktop apps in the popover.
+// Choosing an account here only changes which one new `claude` / `codex` / `agy` processes use:
+// nothing quits, running sessions keep theirs, and the desktop apps are never touched.
 
-/// One Claude Code or Codex account folder, as the popover shows it.
+/// One Claude Code, Codex or Antigravity CLI account folder, as the popover shows it.
 struct CLIRow: Equatable, Identifiable {
     enum SignIn: Equatable {
         /// Signed in. `until`: when the sign-in runs out unless the CLI is used before then.
@@ -14,10 +14,12 @@ struct CLIRow: Equatable, Identifiable {
         /// Signed in another way (an API key).
         case other(String)
 
-        var isGood: Bool {
-            if case .good = self { return true }
+        func isGood(at now: Date) -> Bool {
+            if case .good(let until) = self { return until.map { $0 > now } ?? true }
             return false
         }
+
+        var isGood: Bool { isGood(at: Date()) }
     }
 
     var kind: CLIKind
@@ -39,6 +41,11 @@ struct CLIRow: Equatable, Identifiable {
     var headroom: CLIHeadroom = .unknown
     /// The account to go to: the most room, shown while the active one is low or out.
     var isBest = false
+    /// Non-secret account identifier and credential digest for clearing stale quota errors.
+    var accountKey: String? = nil
+    var credentialFingerprint: String? = nil
+    /// Latest window `resetsAt` crossed since `quota.observedAt`, once `resetGrace` elapsed.
+    var crossedResetAt: Date? = nil
 
     var id: String { "\(kind.rawValue):\(name)" }
     /// The account in a sentence: its own name, or who the default account is.
@@ -64,12 +71,14 @@ struct CLIBoard: Equatable, Identifiable {
     /// Nothing to show: the CLI is not here and nobody is signed in to it.
     var isAbsent: Bool { !commandFound && !rows.contains { $0.signIn != .out || !$0.isDefault } }
 
-    /// `rows` with `isBest` on the account with the most room, only while the active one is low or out.
+    /// `rows` with `isBest` on the account with the most room, only while the active one is low or out
+    /// and the candidate strictly improves on the active account's room.
     static func markingBest(_ rows: [CLIRow]) -> [CLIRow] {
         var rows = rows
         guard let active = rows.first(where: \.isActive), active.headroom.status == .low || active.headroom.status == .out,
               let best = CLIUsage.best(rows.filter { !$0.isActive }.map { ($0.id, $0.headroom) }),
-              let i = rows.firstIndex(where: { $0.id == best }) else { return rows }
+              let i = rows.firstIndex(where: { $0.id == best }),
+              (rows[i].headroom.percentLeft ?? 0) > (active.headroom.percentLeft ?? 0) else { return rows }
         rows[i].isBest = true
         return rows
     }
@@ -107,9 +116,29 @@ extension L {
         t("The \(kind.command) command was not found on this Mac.", "这台 Mac 上没有找到 \(kind.command) 命令。")
     }
 
-    static func cliRenewFailed(_ who: String) -> String {
-        t("The sign-in of \(who) could not be renewed just now. Run claude as that account once, or try again in half an hour.",
-          "暂时无法续期 \(who) 的登录。用该账号运行一次 claude，或半小时后再试。")
+    static func cliRenewFailed(_ who: String, detail: String? = nil) -> String {
+        let d = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let base = t("The sign-in of \(who) could not be renewed just now. Run claude as that account once to check.",
+                     "暂时无法续期 \(who) 的登录。可以用该账号运行一次 claude 检查原因。")
+        return d.isEmpty ? base : "\(base) (\(d))"
+    }
+
+    static func cliRemoved(_ who: String) -> String {
+        t("Removed \(who) and moved its folder to the Trash.", "已移除 \(who)，并将文件夹移到废纸篓。")
+    }
+
+    static func cliRemovedKeychainLeft(_ who: String) -> String {
+        t("Moved \(who)'s folder to the Trash. Its Keychain entry could not be signed out automatically.",
+          "已将 \(who) 的文件夹移到废纸篓；钥匙串里的登录未能自动退出。")
+    }
+
+    static var cliTerminalOpenFailed: String {
+        t("Terminal could not be opened for the sign-in.", "无法打开终端进行登录。")
+    }
+
+    static var cliRemoveExplained: String {
+        t("Switcher signs this account out and moves its folder to the Trash. Shared sessions and settings stay.",
+          "Switcher 会退出这个账号并将文件夹移到废纸篓，共享的会话和设置会保留。")
     }
 
     /// "Dec 3", with the year when it is not this one.
@@ -124,41 +153,86 @@ extension L {
         switch label {
         case "5h": fiveHour
         case "week": week
+        case "30d": t("30d", "30天")
         default: label
         }
     }
 
-    /// A model's own weekly window, named beside the Week meter: "week (Opus)" is "Opus" there.
-    static func cliScope(_ label: String) -> String { cliScopeParts(label).name }
-
     /// A window outside the main ones, split into whose limit it is and how long it runs.
-    /// Claude's "week (Opus)" is ("Opus", nil): the window is the week, said by the meter beside it.
-    /// Codex's "<limit name> <window>" is (limit name, "5h" / "week" / "45m"); the name may hold spaces.
-    static func cliScopeParts(_ label: String) -> (name: String, window: String?) {
-        if label.hasPrefix("week ("), label.hasSuffix(")") {
-            let scope = String(label.dropFirst(6).dropLast())
-            return (scope == "scoped" ? t("Model", "模型") : scope, nil)
+    /// Claude's "week (Opus)" is ("Opus", nil, isWeeklyModel: true).
+    /// Codex's / Antigravity's "<limit name> <window>" is (limit name, "5h" / "week" / "45m", false).
+    static func cliScopeParts(_ label: String) -> CLIUsage.ScopeParts {
+        var parts = CLIUsage.scopeParts(label)
+        if parts.name.isEmpty {
+            parts.name = t("Limit", "额度")
+        } else if parts.isWeeklyModel, parts.name == "scoped" {
+            parts.name = t("Model", "模型")
+        } else if !parts.isWeeklyModel, parts.window == nil, !parts.name.contains(" ") {
+            parts.name = cliWindow(parts.name)
         }
-        guard let space = label.lastIndex(of: " ") else { return (cliWindow(label), nil) }
-        let window = String(label[label.index(after: space)...])
-        guard CLIUsage.isMain(CLIQuotaWindow(label: window, usedPercent: 0, resetsAt: nil)) else { return (label, nil) }
-        return (String(label[..<space]), window)
+        return parts
     }
 
     /// The tooltip of a separate limit, with its whole name.
-    static func cliScopeHelp(_ parts: (name: String, window: String?), percent: Int) -> String {
-        guard let window = parts.window else {
+    static func cliScopeHelp(_ parts: CLIUsage.ScopeParts, percent: Int) -> String {
+        if parts.isWeeklyModel {
             return t("\(parts.name)'s own weekly limit is \(percent)% used.", "\(parts.name) 单独的每周额度已用 \(percent)%。")
         }
-        return t("The separate limit “\(parts.name)” (\(cliWindow(window))) is \(percent)% used.",
-                 "单独的额度「\(parts.name)」（\(cliWindow(window))）已用 \(percent)%。")
+        if let window = parts.window {
+            return t("The separate limit “\(parts.name)” (\(cliWindow(window))) is \(percent)% used.",
+                     "单独的额度「\(parts.name)」（\(cliWindow(window))）已用 \(percent)%。")
+        }
+        return t("The separate limit “\(parts.name)” is \(percent)% used.",
+                 "单独的额度「\(parts.name)」已用 \(percent)%。")
     }
 
     /// Any window's full name, for tooltips and VoiceOver: "Spark (45m)", "Opus (Week)".
     static func cliWindowFull(_ label: String) -> String {
         if CLIUsage.isMain(CLIQuotaWindow(label: label, usedPercent: 0, resetsAt: nil)) { return cliWindow(label) }
-        let (name, window) = cliScopeParts(label)
-        return "\(name) (\(cliWindow(window ?? "week")))"
+        let parts = cliScopeParts(label)
+        if parts.isWeeklyModel { return "\(parts.name) (\(week))" }
+        if let window = parts.window { return "\(parts.name) (\(cliWindow(window)))" }
+        return parts.name
+    }
+
+    static func cliResetKind(_ kind: CLIResetPass.Kind) -> String {
+        switch kind {
+        case .session: "5h"
+        case .weekly: t("weekly", "周")
+        case .fable: "Fable"
+        case .full: t("full", "全量")
+        case .credit: t("general", "通用")
+        }
+    }
+
+    static func cliResetSummary(passes: [CLIResetPass], hasUnattributed: Bool, now: Date = Date()) -> String? {
+        if passes.isEmpty {
+            return hasUnattributed ? t("Unused limit reset available", "有未使用的限额重置券") : nil
+        }
+        let total = passes.reduce(0) { $0 + $1.count }
+        let earliest = passes.compactMap(\.expiresAt).min()
+        if passes.count == 1, let only = passes.first {
+            let base: String
+            if only.kind == .credit {
+                base = only.count == 1
+                    ? t("1 reset", "1 张重置券")
+                    : t("\(only.count) resets", "\(only.count) 张重置券")
+            } else {
+                let k = cliResetKind(only.kind)
+                let zhKind = (k == "5h" || k == "Fable") ? " \(k) " : k
+                base = only.count == 1
+                    ? t("1 \(k) reset", "1 张\(zhKind)重置券")
+                    : t("\(only.count) \(k) resets", "\(only.count) 张\(zhKind)重置券")
+            }
+            guard let earliest else { return base }
+            let d = day(earliest, now: now)
+            let exp = only.count == 1 ? t("until \(d)", "至 \(d)") : t("first until \(d)", "最早至 \(d)")
+            return "\(base) · \(exp)"
+        }
+        let breakdown = passes.map { "\($0.count) \(cliResetKind($0.kind))" }.joined(separator: t(", ", "、"))
+        let base = t("\(total) resets (\(breakdown))", "\(total) 张重置券（\(breakdown)）")
+        guard let earliest else { return base }
+        return "\(base) · " + t("first until \(day(earliest, now: now))", "最早至 \(day(earliest, now: now))")
     }
 }
 
@@ -179,6 +253,7 @@ struct CLISection: View {
     private let staged: Staged
     @AppStorage("cliExpanded") private var stored = ""
     @State private var adding: CLIKind?
+    @State private var removing: String?
     @State private var groupsHeight: CGFloat = 0
     @Environment(\.staticRender) private var staticRender
 
@@ -210,8 +285,8 @@ struct CLISection: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, Metrics.rowH)
                 .help(L.t(
-                    "Accounts for the claude and codex commands, apart from the desktop apps. The one you choose is used by sessions you start afterwards: running sessions keep theirs and nothing quits.",
-                    "claude 和 codex 命令使用的账号，与桌面应用无关。选用的账号只用于之后启动的会话：正在运行的会话保持不变，也不会退出任何程序。"))
+                    "Accounts for the claude, codex and agy commands, apart from the desktop apps. The one you choose is used by sessions you start afterwards: running sessions keep theirs and nothing quits.",
+                    "claude、codex 和 agy 命令使用的账号，与桌面应用无关。选用的账号只用于之后启动的会话：正在运行的会话保持不变，也不会退出任何程序。"))
                 if needsInstall {
                     installNotice
                 } else if model.cliJustInstalled {
@@ -246,8 +321,8 @@ struct CLISection: View {
                 .buttonStyle(SoftButtonStyle(kind: .tinted, compact: true))
                 .fixedSize()
                 .help(L.t(
-                    "Adds Switcher's launchers for claude and codex and one line at the end of ~/.zshrc (and ~/.bashrc if you have one). Open a new terminal for it to take effect.",
-                    "加入 Switcher 的 claude 和 codex 启动器，并在 ~/.zshrc（以及已有的 ~/.bashrc）末尾加入一行。打开新的终端窗口后生效。"))
+                    "Adds Switcher's launchers for claude, codex and agy and one line at the end of ~/.zshrc (and ~/.bashrc if you have one). Open a new terminal for it to take effect.",
+                    "加入 Switcher 的 claude、codex 和 agy 启动器，并在 ~/.zshrc（以及已有的 ~/.bashrc）末尾加入一行。打开新的终端窗口后生效。"))
         }
         .padding(.horizontal, Metrics.rowH)
     }
@@ -262,15 +337,23 @@ struct CLISection: View {
 
     @ViewBuilder private func group(_ board: CLIBoard) -> some View {
         let open = expanded.contains(board.kind)
-        CLIGroupHeader(board: board, expanded: open, reading: model.cliReading.contains(board.kind)) { toggle(board.kind) }
+        let reading = model.cliReading.contains(board.kind)
+        let canRefresh = open && !reading && board.rows.contains(where: \.signIn.isGood) && !staticRender
+        CLIGroupHeader(board: board, expanded: open, reading: reading,
+                       onRefresh: canRefresh ? { model.refreshCLIUsage(board.kind) } : nil) {
+            toggle(board.kind)
+        }
         if open {
             if !board.commandFound {
                 Note(symbol: "info.circle", text: L.cliNotFound(board.kind))
                     .padding(.leading, Metrics.rowH + Metrics.avatar + Metrics.avatarGap)
                     .padding(.vertical, 2)
             }
-            ForEach(board.rows) { row in
-                CLIRowView(model: model, row: row, forcedHover: staged.hover == row.id)
+            let visibleRows = board.rows.filter { row in
+                !(model.cliSignInCreatedNow.contains(board.kind) && model.cliSigningIn[board.kind] == row.name && row.signIn == .out)
+            }
+            ForEach(visibleRows) { row in
+                CLIRowView(model: model, row: row, removing: $removing, forcedHover: staged.hover == row.id)
             }
             if model.cliSigningIn[board.kind] != nil || adding == board.kind {
                 CLISigningInCard(model: model, kind: board.kind)
@@ -289,9 +372,10 @@ struct CLISection: View {
                     .padding(.vertical, 4)
                 }
                 .buttonStyle(QuietButtonStyle())
+                .disabled(model.cliStarting.contains(board.kind))
                 .font(.callout)
-                .help(L.t("Sign in to another \(board.kind.displayName) account in your browser",
-                          "在浏览器里登录另一个 \(board.kind.displayName) 账号"))
+                .help(L.t("Get a sign-in link to add another \(board.kind.displayName) account",
+                          "获取登录链接以添加另一个 \(board.kind.displayName) 账号"))
                 .padding(.bottom, 4)
             }
         }
@@ -314,6 +398,7 @@ struct CLIGroupHeader: View {
     let board: CLIBoard
     let expanded: Bool
     let reading: Bool
+    var onRefresh: (() -> Void)? = nil
     let toggle: () -> Void
 
     @State private var hovering = false
@@ -338,6 +423,18 @@ struct CLIGroupHeader: View {
                             .font(.subheadline)
                             .foregroundStyle(.orange)
                             .help(L.t("Not signed in", "未登录"))
+                    } else if active.signIn.isGood {
+                        let resets = CLIUsage.activeResets(active.quota, now: Date())
+                        if let summary = L.cliResetSummary(passes: resets.passes, hasUnattributed: resets.hasUnattributedReset) {
+                            let count = resets.passes.reduce(0) { $0 + $1.count }
+                            HStack(spacing: 2) {
+                                Image(systemName: "arrow.counterclockwise.circle")
+                                if count > 0 { Text("\(count)").monospacedDigit() }
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                            .help(summary)
+                        }
                     }
                     Text(active.label)
                         .font(.subheadline)
@@ -345,6 +442,8 @@ struct CLIGroupHeader: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .padding(.leading, -4)
+                } else if onRefresh != nil {
+                    Color.clear.frame(width: 18, height: 1)
                 }
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
@@ -361,6 +460,19 @@ struct CLIGroupHeader: View {
         .focused($focused)
         .focusEffectDisabled()
         .onHover { hovering = $0 }
+        .overlay(alignment: .trailing) {
+            if let onRefresh {
+                Button(action: onRefresh) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption.weight(.medium))
+                        .frame(width: Metrics.controlCompact, height: Metrics.controlCompact)
+                }
+                .buttonStyle(QuietButtonStyle())
+                .padding(.trailing, Metrics.rowH + 16)
+                .help(L.t("Refresh \(board.kind.displayName) usage", "刷新 \(board.kind.displayName) 用量"))
+                .accessibilityLabel(L.t("Refresh \(board.kind.displayName) usage", "刷新 \(board.kind.displayName) 用量"))
+            }
+        }
         .accessibilityLabel(board.kind.displayName)
         .accessibilityValue(board.active?.label ?? "")
         .accessibilityHint(expanded ? L.t("Hide accounts", "收起账号") : L.t("Show accounts", "展开账号"))
@@ -374,10 +486,13 @@ struct CLIGroupHeader: View {
 struct CLIRowView: View {
     let model: AppModel
     let row: CLIRow
+    @Binding var removing: String?
     var forcedHover = false
 
     @State private var hovering = false
     @FocusState private var focused: Bool
+    @AppStorage("cliAutoOpenBrowser") private var autoOpenBrowser = false
+    @Environment(\.staticRender) private var staticRender
 
     private var command: String { row.kind.command }
 
@@ -388,18 +503,37 @@ struct CLIRowView: View {
 
     private var ranOut: Bool { timeLeft.map { $0 <= 0 } ?? false }
     private var needsSignIn: Bool { row.signIn == .out || ranOut }
-    private var usable: Bool { !row.isActive && !needsSignIn }
+    private var isRemoving: Bool { model.cliRemoving.contains(row.id) }
+    private var isProfileBusy: Bool { model.isCLIProfileBusy(row.kind, name: row.name) }
+    private var usable: Bool { !row.isActive && !needsSignIn && !isRemoving && model.cliSigningIn[row.kind] != row.name }
     private var highlighted: Bool { (hovering || forcedHover || focused) && usable }
     private var needsRenewal: Bool { row.quotaError == .signInExpired && !needsSignIn && row.kind == .claude }
+    private var canRemove: Bool { !row.isDefault && !isProfileBusy }
+    private var signInBusy: Bool { model.cliStarting.contains(row.kind) || model.cliSigningIn[row.kind] != nil }
+    private var activeResets: (passes: [CLIResetPass], hasUnattributedReset: Bool) {
+        needsSignIn ? ([], false) : CLIUsage.activeResets(row.quota, now: Date())
+    }
 
-    /// The 5-hour and weekly windows, else the first two the CLI reports.
+    /// The main windows (short before weekly), else up to two non-warned windows if none are main.
     private var windows: [CLIQuotaWindow] {
         guard let all = row.quota?.windows, !needsSignIn else { return [] }
-        let main = ["5h", "week"].compactMap { label in all.first { $0.label == label } }
-        return main.isEmpty ? Array(all.prefix(2)) : main
+        let main = all.filter(CLIUsage.isMain).sorted {
+            (CLIUsage.duration($0) ?? .infinity) < (CLIUsage.duration($1) ?? .infinity)
+        }
+        if !main.isEmpty { return Array(main.prefix(2)) }
+        let warned = row.headroom.scopedWarning?.label
+        return Array(all.filter { $0.label != warned }.prefix(2))
     }
 
     var body: some View {
+        if removing == row.id {
+            removeConfirm
+        } else {
+            normalRow
+        }
+    }
+
+    private var normalRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
                 model.useCLI(row)
@@ -418,6 +552,7 @@ struct CLIRowView: View {
                             }
                         }
                         if !windows.isEmpty { meters }
+                        resetPassLine
                         if needsSignIn { signInNote } else { footnote }
                     }
                 }
@@ -448,6 +583,22 @@ struct CLIRowView: View {
                     .strokeBorder(Color.accentColor.opacity(0.7), lineWidth: 2)
             }
         }
+        .overlay(alignment: .topTrailing) {
+            if (hovering || forcedHover) && canRemove {
+                moreMenu
+                    .padding(.trailing, Metrics.rowH)
+                    .padding(.top, Metrics.rowV)
+            }
+        }
+        .contextMenu {
+            if !row.isDefault {
+                Button(L.t("Remove…", "移除…"), role: .destructive) { removing = row.id }
+                    .disabled(!canRemove)
+            }
+        }
+        .accessibilityAction(named: L.t("Remove…", "移除…")) {
+            if canRemove { removing = row.id }
+        }
         .onHover { hovering = $0 }
     }
 
@@ -463,38 +614,93 @@ struct CLIRowView: View {
                 Tag(text: plan.prefix(1).uppercased() + plan.dropFirst())
             }
             Spacer(minLength: 4)
-            if row.isBest, !highlighted {
-                // A status, so a coloured symbol and plain text, as "Claude is running" is.
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.right.circle.fill").foregroundStyle(.green)
-                    Text(L.t("Most room", "余量最多")).foregroundStyle(.secondary)
+            if isRemoving {
+                Spinner(size: 12)
+            } else {
+                if row.isBest, !highlighted {
+                    // A status, so a coloured symbol and plain text, as "Claude is running" is.
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.right.circle.fill").foregroundStyle(.green)
+                        Text(L.t("Most room", "余量最多")).foregroundStyle(.secondary)
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .fixedSize()
+                    .help(L.t("The active account is nearly out; this one has the most usage left. Click to use it for new \(command) sessions.",
+                              "当前账号的额度快用完了，这个账号剩得最多。点它即可让新的 \(command) 会话使用它。"))
                 }
-                .font(.subheadline.weight(.medium))
-                .fixedSize()
-                .help(L.t("The active account is nearly out; this one has the most usage left. Click to use it for new \(command) sessions.",
-                          "当前账号的额度快用完了，这个账号剩得最多。点它即可让新的 \(command) 会话使用它。"))
-            }
-            if row.isActive {
-                HStack(spacing: 3) {
-                    Image(systemName: "checkmark").font(.caption2.weight(.bold))
-                    Text(L.t("Active", "使用中")).font(.subheadline.weight(.medium))
+                if row.isActive {
+                    HStack(spacing: 3) {
+                        Image(systemName: "checkmark").font(.caption2.weight(.bold))
+                        Text(L.t("Active", "使用中")).font(.subheadline.weight(.medium))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Fill.tint, in: Capsule())
+                    .fixedSize()
+                    .help(L.t("New \(command) sessions use this account", "新的 \(command) 会话使用这个账号"))
+                } else if highlighted {
+                    HStack(spacing: 3) {
+                        Text(L.t("Use", "选用"))
+                        Image(systemName: "arrow.right")
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                    .fixedSize()
                 }
-                .foregroundStyle(Color.accentColor)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(Fill.tint, in: Capsule())
-                .fixedSize()
-                .help(L.t("New \(command) sessions use this account", "新的 \(command) 会话使用这个账号"))
-            } else if highlighted {
-                HStack(spacing: 3) {
-                    Text(L.t("Use", "选用"))
-                    Image(systemName: "arrow.right")
+                if (hovering || forcedHover) && canRemove {
+                    Color.clear.frame(width: 16, height: 1)
                 }
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(Color.accentColor)
-                .fixedSize()
             }
         }
+    }
+
+    @ViewBuilder private var moreMenu: some View {
+        let glyph = Image(systemName: "ellipsis.circle").font(.body).foregroundStyle(.secondary)
+        if staticRender {
+            glyph
+        } else {
+            Menu {
+                Button(L.t("Remove…", "移除…"), role: .destructive) { removing = row.id }
+                    .disabled(!canRemove)
+            } label: { glyph }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(L.t("More", "更多"))
+        }
+    }
+
+    private var removeConfirm: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: Metrics.avatarGap) {
+                Avatar(label: "\(row.number)", seed: row.email ?? row.id)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L.t("Remove \(row.label)?", "移除 \(row.label)？"))
+                        .font(.body.weight(.semibold))
+                        .lineLimit(2)
+                    Text(L.cliRemoveExplained)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            HStack(spacing: 6) {
+                Spacer()
+                Button(L.t("Cancel", "取消")) { removing = nil }
+                    .buttonStyle(SoftButtonStyle(compact: true))
+                    .keyboardShortcut(.cancelAction)
+                Button(L.t("Remove", "移除")) {
+                    model.removeCLIAccount(row)
+                    removing = nil
+                }
+                .buttonStyle(SoftButtonStyle(kind: .destructive, compact: true))
+                .disabled(!canRemove)
+            }
+        }
+        .padding(.horizontal, Metrics.rowH)
+        .padding(.vertical, Metrics.rowV)
+        .background(Fill.card, in: RoundedRectangle(cornerRadius: Metrics.radius, style: .continuous))
     }
 
     // MARK: Usage
@@ -564,9 +770,9 @@ struct CLIRowView: View {
         .accessibilityValue("\(percent)%")
     }
 
-    /// The even-pace mark: on the weekly meter only (a 5-hour window is spent in bursts).
+    /// The even-pace mark: on weekly and longer windows (a 5-hour window is spent in bursts).
     private func pace(_ w: CLIQuotaWindow) -> Int? {
-        guard w.label == "week" || CLIUsage.duration(w) == 7 * 86400 else { return nil }
+        guard w.label == "week" || (CLIUsage.duration(w) ?? 0) >= 7 * 86400 else { return nil }
         return CLIUsage.pace(w, now: Date()).map { Int($0.rounded()) }
     }
 
@@ -578,6 +784,27 @@ struct CLIRowView: View {
         windows.filter { $0.resetsAt != nil && $0.usedPercent > 0 }.max { $0.usedPercent < $1.usedPercent }
     }
 
+    private var resetHintSuffix: String {
+        switch row.kind {
+        case .claude: L.t(" (/limit-reset in Claude Code)", "（在 Claude Code 运行 /limit-reset 使用）")
+        case .codex: L.t(" (redeem in ChatGPT / Codex)", "（在 ChatGPT 或 Codex 触发限额时使用）")
+        case .agy: ""
+        }
+    }
+
+    private var resetPassTooltip: String {
+        switch row.kind {
+        case .claude:
+            L.t("Saved rate-limit reset. Run /limit-reset in Claude Code to use one.",
+                "攒下的限额重置券。在 Claude Code 里运行 /limit-reset 即可使用。")
+        case .codex:
+            L.t("Saved ChatGPT rate-limit reset. Redeem in ChatGPT or Codex when rate-limited.",
+                "攒下的 ChatGPT 限额重置券，触发限额时可在 ChatGPT 或 Codex 里使用。")
+        case .agy:
+            L.t("Saved rate-limit reset.", "攒下的限额重置券。")
+        }
+    }
+
     private var usageDetail: String {
         guard let quota = row.quota else { return "" }
         var lines = quota.windows.map { w in
@@ -587,8 +814,28 @@ struct CLIRowView: View {
             lines.append(L.t("The mark on \(L.week) is an even pace: use past it runs out before the reset.",
                              "“\(L.week)”上的刻度是匀速使用的位置：超过它，会在重置前用完。"))
         }
+        if let resetText = L.cliResetSummary(passes: activeResets.passes, hasUnattributed: activeResets.hasUnattributedReset) {
+            lines.append(resetText + resetHintSuffix)
+        }
         lines.append(L.t("Read \(L.ago(quota.observedAt))", "读取于\(L.ago(quota.observedAt))"))
         return lines.joined(separator: "\n")
+    }
+
+    @ViewBuilder private var resetPassLine: some View {
+        let resets = activeResets
+        if let text = L.cliResetSummary(passes: resets.passes, hasUnattributed: resets.hasUnattributedReset) {
+            let accent = row.headroom.status == .out || row.headroom.status == .low
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.counterclockwise.circle")
+                    .foregroundStyle(accent ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                Text(text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .help(resetPassTooltip)
+        }
     }
 
     /// The sign-in on the left, and what the usage is waiting for on the right.
@@ -641,15 +888,26 @@ struct CLIRowView: View {
 
     private var signInNote: some View {
         let lead = ranOut ? L.t("The sign-in has run out.", "登录已失效。") : L.t("Not signed in.", "未登录。")
-        let how = L.t("Sign in opens your browser; or run this in a terminal:", "点“登录”会打开浏览器；也可以在终端运行：")
+        let how = autoOpenBrowser
+            ? L.t("Sign in opens your browser; or run this in a terminal:", "点“登录”会打开浏览器；也可以在终端运行：")
+            : L.t("Sign in copies a browser link; or run this in a terminal:", "点“登录”会复制登录链接；也可以在终端运行：")
         return Note(symbol: ranOut ? "exclamationmark.circle" : "info.circle", text: lead + (L.zh ? "" : " ") + how, tint: ranOut ? .orange : nil)
     }
 
     private var signInSteps: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button(L.t("Sign In…", "登录…")) { model.signInCLI(row) }
-            .buttonStyle(SoftButtonStyle(kind: .tinted, compact: true))
-            .fixedSize()
+            HStack(spacing: 6) {
+                Button(L.t("Sign In…", "登录…")) { model.signInCLI(row) }
+                    .buttonStyle(SoftButtonStyle(kind: .tinted, compact: true))
+                    .disabled(signInBusy || isProfileBusy)
+                    .fixedSize()
+                if !row.isDefault {
+                    Button(L.t("Remove…", "移除…")) { removing = row.id }
+                        .buttonStyle(SoftButtonStyle(compact: true))
+                        .disabled(!canRemove)
+                        .fixedSize()
+                }
+            }
             CommandBox(model: model, command: row.loginCommand)
         }
         .padding(.leading, Metrics.avatar + Metrics.avatarGap)
@@ -666,9 +924,10 @@ struct CLIRowView: View {
             } else {
                 Button(L.t("Renew sign-in", "续期登录")) { model.renewCLISignIn(row) }
                     .buttonStyle(SoftButtonStyle(compact: true))
+                    .disabled(isProfileBusy)
                     .fixedSize()
-                    .help(L.t("Runs claude once as this account, so it renews its own sign-in. Uses a few tokens of its plan.",
-                              "用这个账号运行一次 claude，让它自己续期登录。会用掉套餐里的少量额度。"))
+                    .help(L.t("Runs claude /usage once as this account, so it renews its own sign-in without using model quota.",
+                              "用这个账号运行一次 claude /usage，让它自己续期登录，不消耗模型额度。"))
             }
         }
         .padding(.leading, Metrics.avatar + Metrics.avatarGap)
@@ -728,26 +987,133 @@ struct CommandBox: View {
 
 // MARK: Adding an account
 
-/// While the CLI's own sign-in runs in the background: the browser is open, finish there.
+/// While the CLI's own sign-in runs in the background: captures or opens the sign-in link.
+/// agy also asks for the authorization code the page shows: it is pasted here.
 struct CLISigningInCard: View {
     let model: AppModel
     let kind: CLIKind
+    @Environment(\.staticRender) private var staticRender
+    @AppStorage("cliAutoOpenBrowser") private var autoOpenBrowser = false
+    @State private var code = ""
+    @State private var pasteCallback = ""
+    @State private var showPasteField = false
+    @State private var copiedLink = false
+
+    private var asksForCode: Bool { kind.signInReadsCode }
+    private var codeSent: Bool { model.cliAuthCodeSent.contains(kind) }
+    private var hasURL: Bool { model.cliAuthURL[kind] != nil }
+
+    private var title: String {
+        if asksForCode && codeSent { return L.t("Checking the code…", "正在验证授权码…") }
+        if !hasURL && !staticRender { return L.t("Getting the sign-in link…", "正在获取登录链接…") }
+        if asksForCode { return L.t("Paste the code from the browser", "粘贴浏览器里的授权码") }
+        if !autoOpenBrowser { return L.t("Paste the link in your browser", "在任意浏览器粘贴登录链接") }
+        return L.t("Waiting for the browser…", "等待浏览器…")
+    }
+
+    private var detail: String {
+        if asksForCode {
+            if autoOpenBrowser {
+                return L.t("Sign in and allow access in the browser window that opened. The page then shows a code: copy it and paste it here.",
+                           "在打开的浏览器窗口里登录并允许访问，页面会显示一个授权码：复制后粘贴到这里。")
+            }
+            return L.t("The sign-in link has been copied. Open it in any browser, allow access, then paste the code the page shows here.",
+                       "登录链接已复制到剪贴板。在任意浏览器打开并允许访问，然后把页面显示的授权码粘贴到这里。")
+        }
+        if !autoOpenBrowser {
+            return L.t("The sign-in link has been copied. Paste it into the browser or profile you want to finish signing in.",
+                       "登录链接已自动复制到剪贴板。粘贴到你想用的浏览器或分身里完成授权即可。")
+        }
+        return L.t("Sign in to the \(kind.displayName) account you want in the browser window that opened. It shows up here when you are done.",
+                   "在打开的浏览器窗口里登录想添加的 \(kind.displayName) 账号，完成后会出现在这里。")
+    }
+
+    private func submit() {
+        if model.submitCLIAuthCode(kind, code) { code = "" }
+    }
+
+    private func submitPaste() {
+        let trimmed = pasteCallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        model.submitCLIPaste(kind, trimmed)
+        pasteCallback = ""
+    }
+
+    private var copyLinkButton: some View {
+        Button(copiedLink ? L.t("Copied", "已复制") : L.t("Copy Link", "复制链接")) {
+            model.copyCLIAuthURL(kind)
+            copiedLink = true
+        }
+        .buttonStyle(QuietButtonStyle())
+        .disabled(!hasURL && !staticRender)
+        .font(.subheadline)
+        .help(L.t("Copy the sign-in link to open it in another browser or profile",
+                  "复制登录链接，以便在其他浏览器或分身里打开"))
+    }
+
+    private var openInBrowserButton: some View {
+        Button(autoOpenBrowser ? L.t("Open the Page Again", "重新打开网页") : L.t("Open in Browser", "在浏览器打开")) {
+            model.reopenCLIAuthURL(kind)
+        }
+        .buttonStyle(QuietButtonStyle())
+        .disabled(!hasURL && !staticRender)
+        .font(.subheadline)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Spinner(size: 12)
-                Text(L.t("Waiting for the browser…", "等待浏览器…"))
+                Text(title)
                     .font(.body.weight(.semibold))
             }
-            Text(L.t("Sign in to the \(kind.displayName) account you want in the browser window that opened. It shows up here when you are done.",
-                     "在打开的浏览器窗口里登录想添加的 \(kind.displayName) 账号，完成后会出现在这里。"))
+            Text(detail)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if asksForCode && !codeSent {
+                HStack(spacing: 6) {
+                    TextField(L.t("Authorization code", "授权码"), text: $code)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(submit)
+                        .disabled(!hasURL && !staticRender)
+                    Button(L.t("Submit", "提交"), action: submit)
+                        .buttonStyle(SoftButtonStyle(compact: true))
+                        .disabled(CLILoginRun.normalizedAuthorizationCode(code) == nil)
+                }
+                HStack(spacing: 12) {
+                    openInBrowserButton
+                    if hasURL || staticRender {
+                        copyLinkButton
+                    }
+                    Spacer()
+                }
+            } else if !asksForCode && (hasURL || staticRender) {
+                HStack(spacing: 12) {
+                    copyLinkButton
+                    openInBrowserButton
+                    Button(L.t("Paste Callback…", "粘贴回调…")) {
+                        showPasteField.toggle()
+                    }
+                    .buttonStyle(QuietButtonStyle())
+                    .font(.subheadline)
+                    Spacer()
+                }
+                if showPasteField {
+                    HStack(spacing: 6) {
+                        TextField(L.t("Callback URL or code#state", "回调地址或 code#state"), text: $pasteCallback)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit(submitPaste)
+                        Button(L.t("Submit", "提交"), action: submitPaste)
+                            .buttonStyle(SoftButtonStyle(compact: true))
+                            .disabled(pasteCallback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
             HStack(spacing: 6) {
                 Button(L.t("Use Terminal Instead", "改用终端")) { model.continueCLISignInInTerminal(kind) }
                     .buttonStyle(QuietButtonStyle())
+                    .disabled(!model.cliCanHandoff.contains(kind) && !staticRender)
                     .font(.subheadline)
                     .help(L.t("If no browser opened: sign in in a Terminal window", "如果没有打开浏览器：在终端窗口里登录"))
                 Spacer()
@@ -758,6 +1124,11 @@ struct CLISigningInCard: View {
         }
         .padding(Metrics.gap)
         .background(Fill.card, in: RoundedRectangle(cornerRadius: Metrics.radius, style: .continuous))
+        .task(id: copiedLink) {
+            guard copiedLink else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { copiedLink = false }
+        }
         .accessibilityElement(children: .contain)
     }
 }
