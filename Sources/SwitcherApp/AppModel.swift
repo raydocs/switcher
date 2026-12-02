@@ -60,9 +60,10 @@ final class AppModel {
     private(set) var cliSignInCreatedNow: Set<CLIKind> = []
     /// True while the background sign-in process is still live and can be handed off to Terminal.
     private(set) var cliCanHandoff: Set<CLIKind> = []
-    /// The authorization address agy printed for the sign-in that is running (opened in the browser),
-    /// and whether the pasted code was already handed over.
+    /// The authorization address printed or intercepted for the sign-in that is running,
+    /// whether Switcher already copied it, and whether an agy code was submitted.
     private(set) var cliAuthURL: [CLIKind: URL] = [:]
+    private(set) var cliAuthURLAutoCopied: Set<CLIKind> = []
     private(set) var cliAuthCodeSent: Set<CLIKind> = []
     /// True once "Install" has run here: what is left is to open a new terminal.
     private(set) var cliJustInstalled = false
@@ -187,6 +188,7 @@ final class AppModel {
                 let listed = cli.list(b.kind)
                 let activePath = cli.active(b.kind).path
                 let activity = CLIUsage.lastActivity(b.kind, env: cli.env, now: now)
+                let switchedAt = CLIUsage.pointerChangedAt(b.kind, env: cli.env)
                 let byName = Dictionary(b.rows.map { ($0.name, $0) }) { a, _ in a }
                 if listed.map(\.name) != b.rows.map(\.name) { needsBoardRefresh = true }
                 var activeStatus: CLIHeadroom.Status = .unknown
@@ -196,17 +198,26 @@ final class AppModel {
                     let signedIn: Bool
                     if p.kind == .codex || (p.kind == .agy && !p.isDefault) {
                         let s = cli.signIn(p, keychain: MemoryCLIKeychain())
-                        signedIn = s.state == .signedIn && (s.refreshExpiresAt.map { $0 > now } ?? true)
+                        if s.state == .signedIn {
+                            signedIn = s.refreshExpiresAt.map { $0 > now } ?? true
+                        } else if p.kind == .codex, s.state == .signedOut,
+                                  !FileManager.default.fileExists(atPath: p.path + "/auth.json") {
+                            signedIn = known?.signIn.isGood(at: now) ?? false
+                        } else {
+                            signedIn = false
+                        }
                     } else {
                         signedIn = known?.signIn.isGood(at: now) ?? false
                     }
                     let accountKey = known?.accountKey ?? cli.identity(p)?.accountKey
                     let quota = signedIn ? cache.quota(for: p, accountKey: accountKey) : nil
-                    let head = CLIUsage.headroom(quota, signedIn: signedIn, now: now, lastActivity: activity)
+                    let head = CLIUsage.headroom(quota, signedIn: signedIn, now: now, lastActivity: activity,
+                                                 isActive: isActive, switchedAt: switchedAt)
                     if isActive { activeStatus = head.status }
                     return CLIRefreshState(id: p.id, isActive: isActive, signedIn: signedIn,
                                            observedAt: quota?.observedAt, lastAttempt: attempts[p.id],
-                                           failures: failures[p.id] ?? 0)
+                                           failures: failures[p.id] ?? 0,
+                                           crossedResetAt: CLIRefreshPlan.crossedReset(in: quota, now: now))
                 }
                 let ids = Set(CLIRefreshPlan.due(states, activeStatus: activeStatus,
                                                  lastActivity: activity, lowPower: lowPower, now: now))
@@ -231,13 +242,15 @@ final class AppModel {
         if isPreview { return }
         let board = self.board
         queue.async {
-            let boards = board.board()
+            let now = Date()
+            let boards = board.board(now: now)
             let found = board.ccSameImport()
+            let crossed = board.antigravityUsage.crossedReset(now: now)
             Task { @MainActor in
                 // Assign only what changed, so a quiet 15-second tick redraws nothing.
                 if self.boards != boards { self.boards = boards }
                 if self.ccSame != found { self.ccSame = found }
-                self.refreshQuotasIfDue()
+                self.refreshQuotasIfDue(crossedResetAt: crossed)
             }
         }
     }
@@ -245,19 +258,30 @@ final class AppModel {
     @ObservationIgnored private var quotasReadAt: Date?
     @ObservationIgnored private var readingQuotas = false
 
-    /// Antigravity quotas come from Google: read them at most every 5 minutes (sooner with `force`).
-    func refreshQuotasIfDue(force: Bool = false) {
+    /// Antigravity quotas come from Google: read them at most every 5 minutes (sooner with `force` or crossed reset).
+    func refreshQuotasIfDue(force: Bool = false, crossedResetAt: Date? = nil) {
         if isPreview || readingQuotas { return }
-        if !force, let at = quotasReadAt, max(0, Date().timeIntervalSince(at)) < 300 { return }
+        let now = Date()
+        let resetReady = CLIRefreshPlan.resetReady(crossedResetAt: crossedResetAt, lastAttempt: quotasReadAt, now: now)
+        if !force, !resetReady, let at = quotasReadAt, max(0, now.timeIntervalSince(at)) < 300 { return }
         readingQuotas = true
-        let board = self.board
+        let board = self.board, cli = self.cli, keychain = self.cliKeychain, coreQueue = self.queue, seqBox = self.cliSeqBox
         Task.detached {
-            await board.refreshAntigravityUsage()
-            let boards = board.board()
+            let refreshed = await board.refreshAntigravityUsage()
+            let result = await withCheckedContinuation { (cont: CheckedContinuation<(boards: [AppBoard], cliBoards: [CLIBoard], seq: UInt64), Never>) in
+                coreQueue.async {
+                    CLIQuotaCache(env: cli.env).syncFromAntigravity(refreshed, profiles: cli, keychain: keychain)
+                    let boards = board.board()
+                    let cliBoards = Self.readCLI(cli, keychain)
+                    let seq = seqBox.next()
+                    cont.resume(returning: (boards, cliBoards, seq))
+                }
+            }
             await MainActor.run {
                 self.readingQuotas = false
                 self.quotasReadAt = Date()
-                if self.boards != boards { self.boards = boards }
+                if self.boards != result.boards { self.boards = result.boards }
+                self.setCLI(result.cliBoards, seq: result.seq)
             }
         }
     }
@@ -349,7 +373,20 @@ final class AppModel {
             let seq = seqBox.next()
             Task { @MainActor in
                 self.setCLI(boards, seq: seq)
-                for kind in CLIKind.allCases where kinds.contains(kind) { self.loadCLIQuota(kind) }
+                let now = Date()
+                for kind in CLIKind.allCases {
+                    if kinds.contains(kind) {
+                        self.loadCLIQuota(kind)
+                    } else if let b = self.cliBoard(kind), b.commandFound {
+                        let activeStatus = b.active?.headroom.status ?? .unknown
+                        let names = b.rows.filter { row in
+                            row.signIn.isGood(at: now)
+                                && (row.isActive || activeStatus == .low || activeStatus == .out)
+                                && CLIRefreshPlan.resetReady(crossedResetAt: row.crossedResetAt, lastAttempt: self.cliAttempt[row.id], now: now)
+                        }.map(\.name)
+                        if !names.isEmpty { self.loadCLIQuota(kind, only: names) }
+                    }
+                }
             }
         }
     }
@@ -408,6 +445,7 @@ final class AppModel {
         let now = Date()
         return CLIKind.allCases.compactMap { kind -> CLIBoard? in
             let activity = CLIUsage.lastActivity(kind, env: cli.env, now: now)
+            let switchedAt = CLIUsage.pointerChangedAt(kind, env: cli.env)
             guard let group = CLICommands.list(cli, keychain: keychain, kinds: [kind]).first else { return nil }
             let listed = cli.list(kind)
             let commands = Dictionary(listed.map { ($0.path, kind.loginCommand($0)) }) { a, _ in a }
@@ -428,12 +466,22 @@ final class AppModel {
                 let good = signIn.isGood(at: now)
                 // A window that reset since the reading shows 0 % (or goes) instead of the old number.
                 var quota = signIn == .out ? nil : info?.quota
-                if let read = quota { quota?.windows = CLIUsage.current(read, now: now, lastActivity: activity) }
+                let crossedResetAt = CLIRefreshPlan.crossedReset(in: quota, now: now)
+                if let read = quota {
+                    quota?.windows = CLIUsage.current(read, now: now, lastActivity: activity, isActive: e.active, switchedAt: switchedAt)
+                    if let passes = read.resetPasses {
+                        quota?.resetPasses = passes.filter { $0.count > 0 && ($0.expiresAt.map { $0 > now } ?? true) }
+                    }
+                    if let until = read.unusedResetValidUntil, until <= now {
+                        quota?.unusedResetValidUntil = nil
+                    }
+                }
                 return CLIRow(kind: kind, number: e.number, name: e.name, isDefault: e.isDefault, isActive: e.active,
                               email: e.email, plan: e.plan ?? info?.quota?.plan, signIn: signIn,
                               loginCommand: commands[e.path] ?? "", quota: quota,
-                              headroom: CLIUsage.headroom(quota, signedIn: good, now: now, lastActivity: activity),
-                              accountKey: info?.accountKey, credentialFingerprint: info?.fingerprint)
+                              headroom: CLIUsage.headroom(quota, signedIn: good, now: now, lastActivity: activity, isActive: e.active, switchedAt: switchedAt),
+                              accountKey: info?.accountKey, credentialFingerprint: info?.fingerprint,
+                              crossedResetAt: crossedResetAt)
             }
             rows = CLIBoard.markingBest(rows)
             let found = group.shimInstalled || CLIShim.findRealBinary(kind, env: cli.env) != nil
@@ -468,7 +516,7 @@ final class AppModel {
             let result = Result {
                 let p = try Self.profile(cli, row.kind, row.name)
                 if p.kind == .agy, !p.isDefault { try cli.prepareAgyProfile(p) }
-                try cli.setActive(p)
+                try cli.activate(p, keychain: keychain)
             }
             let boards = Self.readCLI(cli, keychain)
             let seq = seqBox.next()
@@ -480,10 +528,11 @@ final class AppModel {
                     self.banner = ready
                         ? Banner(kind: .success, text: L.cliNowUses(row.kind, row.label))
                         : Banner(kind: .info, text: L.cliChosenNoEffect(row.kind, row.label))
-                    if let updated = self.cliBoard(row.kind)?.rows.first(where: { $0.name == row.name }),
-                       updated.quota == nil, updated.signIn.isGood
-                    {
-                        self.loadCLIQuota(row.kind, only: [row.name])
+                    if let updated = self.cliBoard(row.kind)?.rows.first(where: { $0.name == row.name }), updated.signIn.isGood {
+                        let staleOrTight = updated.quota.map { Date().timeIntervalSince($0.observedAt) >= 60 } ?? true
+                        if staleOrTight || updated.crossedResetAt != nil || updated.headroom.status != .ok {
+                            self.loadCLIQuota(row.kind, only: [row.name])
+                        }
                     }
                 case .failure(let error):
                     self.banner = Banner(kind: .error, text: error.localizedDescription)
@@ -533,18 +582,37 @@ final class AppModel {
         }
     }
 
-    /// agy prints an authorization address and then waits for the code: open the address in the
-    /// browser as soon as it shows up (give up looking after about a minute).
-    private func watchForCLIAuthURL(_ kind: CLIKind, run: CLILoginRun, token: UUID) {
+    /// Watch for the CLI's authorization URL (preferring the intercepted `BROWSER` URL so the
+    /// loopback callback works seamlessly). Opens or copies it based on `openInBrowser`.
+    private func watchForCLIAuthURL(_ kind: CLIKind, run: CLILoginRun, token: UUID, openInBrowser: Bool) {
         Task { @MainActor in
+            var firstFallback: (url: URL, at: Date)?
             for _ in 0..<200 {
                 guard self.cliSignInTokens[kind] == token, self.cliLoginRuns[kind] === run else { return }
-                if let url = run.authorizationURL {
+                let chosen: URL?
+                if let captured = run.capturedBrowserURL {
+                    chosen = captured
+                } else if !openInBrowser && (kind == .claude || kind == .codex), let printed = run.authorizationURL {
+                    if let first = firstFallback {
+                        chosen = Date().timeIntervalSince(first.at) >= 1.5 ? first.url : nil
+                    } else {
+                        firstFallback = (printed, Date())
+                        chosen = nil
+                    }
+                } else {
+                    chosen = run.authorizationURL
+                }
+                if let url = chosen {
                     self.cliAuthURL[kind] = url
-                    NSWorkspace.shared.open(url)
+                    if openInBrowser {
+                        if kind.signInReadsCode { NSWorkspace.shared.open(url) }
+                    } else {
+                        self.copy(url.absoluteString)
+                        self.cliAuthURLAutoCopied.insert(kind)
+                    }
                     return
                 }
-                try? await Task.sleep(nanoseconds: 300_000_000)
+                try? await Task.sleep(nanoseconds: 250_000_000)
             }
         }
     }
@@ -558,8 +626,24 @@ final class AppModel {
         return true
     }
 
+    /// Submit a pasted loopback callback URL or `code#state` to a waiting CLI login run.
+    func submitCLIPaste(_ kind: CLIKind, _ raw: String) {
+        guard !isPreview, let run = cliLoginRuns[kind] else { return }
+        Task { @MainActor in
+            do {
+                try await run.submitPaste(raw)
+            } catch {
+                self.banner = Banner(kind: .error, text: error.localizedDescription)
+            }
+        }
+    }
+
     func reopenCLIAuthURL(_ kind: CLIKind) {
         if let url = cliAuthURL[kind] { NSWorkspace.shared.open(url) }
+    }
+
+    func copyCLIAuthURL(_ kind: CLIKind) {
+        if let url = cliAuthURL[kind] { copy(url.absoluteString) }
     }
 
     /// The sign-in that is running, in Terminal instead (when the browser flow does not work here).
@@ -593,8 +677,10 @@ final class AppModel {
         cliCancelled.remove(p.kind)
         cliHandoff[p.kind] = nil
         cliAuthURL[p.kind] = nil
+        cliAuthURLAutoCopied.remove(p.kind)
         cliAuthCodeSent.remove(p.kind)
         cliSigningIn[p.kind] = p.name
+        let autoOpenBrowser = UserDefaults.standard.bool(forKey: "cliAutoOpenBrowser")
         if createdNow {
             cliSignInCreatedNow.insert(p.kind)
         } else {
@@ -620,6 +706,7 @@ final class AppModel {
                 let wasSignedOut = createdNow || beforeSignIn.state == .signedOut
                 let beforeExpired = beforeSignIn.refreshExpiresAt.map { $0 <= startedAt } ?? false
                 let run = CLILoginRun(profile: p, binary: binary, workingDirectory: cli.env.home,
+                                      autoOpenBrowser: autoOpenBrowser,
                                       baseEnvironment: cli.env.augmentedEnvironment())
                 try run.start()
                 let initialBoards: ([CLIBoard], UInt64)? = createdNow ? (Self.readCLI(cli, keychain), seqBox.next()) : nil
@@ -661,7 +748,7 @@ final class AppModel {
                     if let (boards, seq) = started.initialBoards { self.setCLI(boards, seq: seq) }
                     self.cliLoginRuns[p.kind] = run
                     self.cliCanHandoff.insert(p.kind)
-                    if p.kind.signInReadsCode { self.watchForCLIAuthURL(p.kind, run: run, token: token) }
+                    self.watchForCLIAuthURL(p.kind, run: run, token: token, openInBrowser: autoOpenBrowser)
                     if self.cliCancelled.contains(p.kind) {
                         DispatchQueue.global(qos: .userInitiated).async { run.cancel() }
                     }
@@ -866,14 +953,15 @@ final class AppModel {
                                                          lowPower: lowPower, now: now)
             if !force, isBackingOff { return nil }
             if force, respectRateLimit, isBackingOff, cliQuotaErrors[row.id]?.isRateLimited == true { return nil }
-            if !force, only == nil, let last = cliAttempt[row.id], max(0, now.timeIntervalSince(last)) < minWait { return nil }
+            let resetReady = CLIRefreshPlan.resetReady(crossedResetAt: row.crossedResetAt, lastAttempt: cliAttempt[row.id], now: now)
+            if !force, !resetReady, only == nil, let last = cliAttempt[row.id], max(0, now.timeIntervalSince(last)) < minWait { return nil }
             return Target(name: row.name, id: row.id, gen: cliQuotaGen[row.id] ?? 0)
         }
         guard !targets.isEmpty else { return }
 
         cliReading.insert(kind)
         for t in targets { cliAttempt[t.id] = now }
-        let cli = self.cli, keychain = self.cliKeychain, coreQueue = self.queue, seqBox = self.cliSeqBox
+        let board = self.board, cli = self.cli, keychain = self.cliKeychain, coreQueue = self.queue, seqBox = self.cliSeqBox
         let augmentedEnv = cli.env.augmentedEnvironment()
 
         struct ReadRecord: Sendable {
@@ -890,17 +978,40 @@ final class AppModel {
             var records: [ReadRecord] = []
             for t in targets {
                 guard let p = try? Self.profile(cli, kind, t.name) else { continue }
-                let beforeKey = cli.identity(p, keychain: keychain)?.accountKey
-                let beforeFP = cli.credentialFingerprint(p, keychain: keychain)
+                var beforeKey = cli.identity(p, keychain: keychain)?.accountKey
+                var beforeFP = cli.credentialFingerprint(p, keychain: keychain)
                 let outcome: Result<CLIQuota, CLIQuotaError>
                 do {
                     let quota: CLIQuota
                     switch kind {
                     case .claude:
-                        quota = try await ClaudeCodeQuota.read(profile: p, profiles: cli, keychain: keychain, http: URLSessionHTTPGetter())
+                        do {
+                            quota = try await ClaudeCodeQuota.read(profile: p, profiles: cli, keychain: keychain, http: URLSessionHTTPGetter(), preferEndpoint: force)
+                        } catch let err as CLIQuotaError where ClaudeCodeQuota.shouldAttemptAutoRenew(error: err) {
+                            if ClaudeCodeQuota.canAutoRenew(profile: p, profiles: cli, keychain: keychain),
+                               let binary = Self.realBinary(cli, .claude),
+                               case .success = ClaudeCodeQuota.renewLoginResult(
+                                   profile: p, claudeBinary: binary, stateDir: cli.env.config + "/renew",
+                                   force: false, environment: augmentedEnv
+                               )
+                            {
+                                if let renewedKey = cli.identity(p, keychain: keychain)?.accountKey {
+                                    if beforeKey == nil || renewedKey == beforeKey {
+                                        beforeKey = renewedKey
+                                        beforeFP = cli.credentialFingerprint(p, keychain: keychain)
+                                    }
+                                } else if beforeKey == nil {
+                                    beforeFP = cli.credentialFingerprint(p, keychain: keychain)
+                                }
+                                quota = try await ClaudeCodeQuota.read(profile: p, profiles: cli, keychain: keychain, http: URLSessionHTTPGetter(), preferEndpoint: force)
+                            } else {
+                                throw err
+                            }
+                        }
                     case .codex:
                         guard let binary = Self.realBinary(cli, .codex) else { throw CLIQuotaError.unavailable(L.cliNotFound(.codex)) }
-                        quota = try await CodexQuota.read(profile: p, codexBinary: binary, environment: augmentedEnv)
+                        quota = try await CodexQuota.read(profile: p, codexBinary: binary, profiles: cli, keychain: keychain,
+                                                          http: URLSessionHTTPGetter(), environment: augmentedEnv)
                     case .agy:
                         quota = try await AgyCLIQuota.read(profile: p, profiles: cli, keychain: keychain)
                     }
@@ -919,12 +1030,13 @@ final class AppModel {
             }
 
             let collected = records
-            let finished = await withCheckedContinuation { (cont: CheckedContinuation<(boards: [CLIBoard], seq: UInt64, validOutcomes: [String: CLIQuotaError?], staleIDs: Set<String>, contexts: [String: (accountKey: String?, fingerprint: String?)]), Never>) in
+            let finished = await withCheckedContinuation { (cont: CheckedContinuation<(boards: [CLIBoard], desktopBoards: [AppBoard]?, seq: UInt64, validOutcomes: [String: CLIQuotaError?], staleIDs: Set<String>, contexts: [String: (accountKey: String?, fingerprint: String?)]), Never>) in
                 coreQueue.async {
                     let cache = CLIQuotaCache(env: cli.env)
                     var validOutcomes: [String: CLIQuotaError?] = [:]
                     var staleIDs: Set<String> = []
                     var contexts: [String: (accountKey: String?, fingerprint: String?)] = [:]
+                    var agySynced = false
                     for r in collected {
                         let p = r.profile
                         let nowKey = cli.identity(p, keychain: keychain)?.accountKey
@@ -942,15 +1054,20 @@ final class AppModel {
                                 continue
                             }
                             try? cache.store(q, for: p, accountKey: r.afterKey, credentialFingerprint: r.afterFP)
+                            if p.kind == .agy, let email = r.afterKey, email.contains("@") {
+                                board.antigravityUsage.syncFromCLI(email: email, quota: q)
+                                agySynced = true
+                            }
                             validOutcomes[p.id] = .some(nil)
                         case .failure(let err):
                             validOutcomes[p.id] = err
                             contexts[p.id] = (r.afterKey, r.afterFP)
                         }
                     }
+                    let desktopBoards = agySynced ? board.board() : nil
                     let boards = Self.readCLI(cli, keychain)
                     let seq = seqBox.next()
-                    cont.resume(returning: (boards, seq, validOutcomes, staleIDs, contexts))
+                    cont.resume(returning: (boards, desktopBoards, seq, validOutcomes, staleIDs, contexts))
                 }
             }
 
@@ -980,6 +1097,9 @@ final class AppModel {
                     }
                 }
                 self.cliReading.remove(kind)
+                if let desktopBoards = finished.desktopBoards, self.boards != desktopBoards {
+                    self.boards = desktopBoards
+                }
                 self.setCLI(finished.boards, seq: finished.seq)
                 if let pending = self.cliPendingQuota.removeValue(forKey: kind) {
                     self.loadCLIQuota(kind, force: pending.force, only: pending.names.map(Array.init),
@@ -990,32 +1110,40 @@ final class AppModel {
     }
 
     /// Have Claude Code renew this account's sign-in (one minimal run of the real CLI), then read
-    /// its usage again. Only from the row's button.
+    /// its usage again. Always attempts immediately when triggered from the row's button.
     func renewCLISignIn(_ row: CLIRow) {
         guard !isPreview, row.kind == .claude, !isCLIProfileBusy(row.kind, name: row.name) else { return }
         cliRenewing.insert(row.id)
         let cli = self.cli, keychain = self.cliKeychain, coreQueue = self.queue, seqBox = self.cliSeqBox
         let rowID = row.id, rowName = row.name, rowLabel = row.label
         DispatchQueue.global(qos: .userInitiated).async {
-            var renewed = false
-            if let p = try? Self.profile(cli, .claude, rowName), let binary = Self.realBinary(cli, .claude) {
-                renewed = ClaudeCodeQuota.renewLogin(profile: p, claudeBinary: binary,
-                                                     stateDir: cli.env.config + "/renew",
-                                                     environment: cli.env.augmentedEnvironment())
+            let outcome: Result<Void, CLIQuotaError>
+            if let p = try? Self.profile(cli, .claude, rowName) {
+                if let binary = Self.realBinary(cli, .claude) {
+                    outcome = ClaudeCodeQuota.renewLoginResult(
+                        profile: p, claudeBinary: binary,
+                        stateDir: cli.env.config + "/renew", force: true,
+                        environment: cli.env.augmentedEnvironment()
+                    )
+                } else {
+                    outcome = .failure(.unavailable(L.cliNotFound(.claude)))
+                }
+            } else {
+                outcome = .failure(.unavailable(L.cliGone(rowName)))
             }
-            let ok = renewed
             coreQueue.async {
                 let boards = Self.readCLI(cli, keychain)
                 let seq = seqBox.next()
                 Task { @MainActor in
                     self.cliRenewing.remove(rowID)
-                    if ok {
+                    switch outcome {
+                    case .success:
                         self.clearCLIQuotaState(rowID, clearAttempt: true)
                         self.setCLI(boards, seq: seq)
                         self.loadCLIQuota(.claude, force: true, only: [rowName])
-                    } else {
+                    case .failure(let error):
                         self.setCLI(boards, seq: seq)
-                        self.banner = Banner(kind: .info, text: L.cliRenewFailed(rowLabel))
+                        self.banner = Banner(kind: .info, text: L.cliRenewFailed(rowLabel, detail: error.errorDescription))
                     }
                 }
             }

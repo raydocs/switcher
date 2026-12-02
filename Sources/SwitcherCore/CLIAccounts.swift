@@ -40,9 +40,15 @@ public protocol CLIKeychain: AnyObject {
     func exists(service: String, account: String?) -> Bool
     /// Every `Claude Code-credentials*` service name in the login keychain.
     func claudeServices() -> [String]
+    /// Create or update one item. Only the agy account switch uses it.
+    func write(service: String, account: String, value: String) throws
 }
 
 public extension CLIKeychain {
+    func write(service: String, account: String, value: String) throws {
+        throw SwitcherError.message("this keychain is read-only")
+    }
+
     func read(service: String, account: String?) -> String? {
         guard account == nil else { return nil }
         return read(service: service)
@@ -97,6 +103,26 @@ public final class LiveCLIKeychain: CLIKeychain {
         return found.sorted()
     }
 
+    /// `security -i` reads the command from stdin, so the secret never shows in a process list.
+    public func write(service: String, account: String, value: String) throws {
+        guard value.allSatisfy({ $0.isASCII && !$0.isWhitespace && $0 != "\"" && $0 != "\\" }),
+              service.allSatisfy({ $0.isLetter || $0.isNumber }), account.allSatisfy({ $0.isLetter || $0.isNumber }) else {
+            throw SwitcherError.message("refusing to write an unexpected keychain value")
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        p.arguments = ["-i"]
+        let input = Pipe()
+        p.standardInput = input
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        input.fileHandleForWriting.write(Data("add-generic-password -U -s \(service) -a \(account) -w \(value)\n".utf8))
+        try? input.fileHandleForWriting.close()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { throw SwitcherError.message("could not update the keychain item \(service)") }
+    }
+
     static func security(_ args: [String]) -> (Int32, String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
@@ -124,6 +150,7 @@ public final class MemoryCLIKeychain: CLIKeychain {
         read(service: service, account: account) != nil
     }
     public func claudeServices() -> [String] { items.keys.filter { $0.hasPrefix("Claude Code-credentials") }.sorted() }
+    public func write(service: String, account: String, value: String) throws { items["\(service)/\(account)"] = value }
 }
 
 extension CLIProfiles {
@@ -207,16 +234,15 @@ extension CLIProfiles {
     public func identity(_ profile: CLIProfile, keychain: CLIKeychain? = nil) -> CLIIdentity? {
         switch profile.kind {
         case .claude:
-            guard let d = fm.contents(atPath: env.claudeJSON(profile)),
-                  let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                  let a = o["oauthAccount"] as? [String: Any] else { return nil }
+            guard let a = claudeOAuthAccount(profile) else { return nil }
             let email = Self.nonEmpty(a["emailAddress"])
             let org = Self.nonEmpty(a["organizationName"])
             let key = Self.nonEmpty(a["accountUuid"]).map { "\($0):\(Self.nonEmpty(a["organizationUuid"]) ?? "")" }
             guard email != nil || org != nil || key != nil else { return nil }
-            return CLIIdentity(email: email, organization: org, plan: nil, accountKey: key)
+            let plan = Self.claudePlan(from: keychain.flatMap { claudeOAuth(profile, keychain: $0) }, account: a)
+            return CLIIdentity(email: email, organization: org, plan: plan, accountKey: key)
         case .codex:
-            guard let auth = codexAuth(profile),
+            guard let auth = codexAuth(profile, keychain: keychain),
                   let tokens = auth["tokens"] as? [String: Any],
                   Self.nonEmpty(tokens["refresh_token"]) != nil else { return nil }
             let claims = Self.nonEmpty(tokens["id_token"]).flatMap(Self.jwtClaims) ?? [:]
@@ -244,9 +270,67 @@ extension CLIProfiles {
         }
     }
 
-    func codexAuth(_ profile: CLIProfile) -> [String: Any]? {
-        guard let d = fm.contents(atPath: profile.path + "/auth.json") else { return nil }
-        return try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+    private static func stripTOMLComment(_ line: String) -> String {
+        var inDouble = false
+        var inSingle = false
+        var escaped = false
+        for (i, ch) in zip(line.indices, line) {
+            if inDouble {
+                if escaped { escaped = false; continue }
+                if ch == "\\" { escaped = true; continue }
+                if ch == "\"" { inDouble = false }
+            } else if inSingle {
+                if ch == "'" { inSingle = false }
+            } else {
+                if ch == "\"" { inDouble = true }
+                else if ch == "'" { inSingle = true }
+                else if ch == "#" { return String(line[..<i]) }
+            }
+        }
+        return line
+    }
+
+    func codexCredentialsStoreMode(_ profile: CLIProfile) -> String? {
+        let path = profile.path + "/config.toml"
+        let fallback = env.defaultFolder(.codex) + "/config.toml"
+        let text = (try? String(contentsOfFile: path, encoding: .utf8))
+            ?? (profile.isDefault ? nil : (try? String(contentsOfFile: fallback, encoding: .utf8)))
+        guard let text else { return nil }
+        for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = Self.stripTOMLComment(String(rawLine)).trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("[") { break }
+            let parts = line.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            guard parts[0].trimmingCharacters(in: .whitespaces) == "cli_auth_credentials_store" else { continue }
+            var val = parts[1].trimmingCharacters(in: .whitespaces)
+            if let q = val.first, (q == "\"" || q == "'"), val.count >= 2, val.last == q {
+                val = String(val.dropFirst().dropLast())
+            }
+            return val.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        return nil
+    }
+
+    func codexAuth(_ profile: CLIProfile, keychain: CLIKeychain? = nil) -> [String: Any]? {
+        func fileAuth() -> [String: Any]? {
+            guard let d = fm.contents(atPath: profile.path + "/auth.json") else { return nil }
+            return try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+        }
+        func keychainAuth() -> [String: Any]? {
+            guard let raw = keychain?.read(service: codexKeychainService, account: codexKeychainAccount(path: profile.path)) else { return nil }
+            return try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        }
+        switch codexCredentialsStoreMode(profile) {
+        case "file":
+            return fileAuth()
+        case "keyring":
+            return keychainAuth()
+        case "auto":
+            return keychainAuth() ?? fileAuth()
+        default:
+            return fileAuth() ?? keychainAuth()
+        }
     }
 
     /// A JWT's payload, decoded without checking the signature (identity display only).
@@ -283,9 +367,19 @@ extension CLIProfiles {
             }
             return nil
         case .codex:
+            let mode = codexCredentialsStoreMode(profile)
             let path = profile.path + "/auth.json"
-            if let d = fm.contents(atPath: path), (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] == nil {
-                return "\(path) is not valid JSON"
+            let acct = codexKeychainAccount(path: profile.path)
+            if mode != "keyring", let d = fm.contents(atPath: path) {
+                if (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] == nil {
+                    return "\(path) is not valid JSON"
+                }
+                if mode == "file" || mode == nil { return nil }
+            }
+            if mode != "file", let raw = keychain.read(service: codexKeychainService, account: acct) {
+                if (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] == nil {
+                    return "keychain item \"\(codexKeychainService)\" (\(acct)) is not valid JSON"
+                }
             }
             return nil
         case .agy:
@@ -309,7 +403,7 @@ extension CLIProfiles {
             }
             return CLISignIn(state: .signedIn, accessExpiresAt: date(o["expiresAt"]), refreshExpiresAt: date(o["refreshTokenExpiresAt"]))
         case .codex:
-            guard let auth = codexAuth(profile) else { return CLISignIn(state: .signedOut) }
+            guard let auth = codexAuth(profile, keychain: keychain) else { return CLISignIn(state: .signedOut) }
             let tokens = auth["tokens"] as? [String: Any]
             let mode = Self.nonEmpty(auth["auth_mode"]) ?? (tokens != nil ? "chatgpt" : "apikey")
             let normalized = mode.lowercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "")
@@ -327,9 +421,34 @@ extension CLIProfiles {
         }
     }
 
-    /// The Claude subscription type the credentials name (`pro`, `max`, …).
+    func claudeOAuthAccount(_ profile: CLIProfile) -> [String: Any]? {
+        guard let d = fm.contents(atPath: env.claudeJSON(profile)),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+        return o["oauthAccount"] as? [String: Any]
+    }
+
+    /// Claude plan label from `claudeAiOauth` and `.claude.json` `oauthAccount`:
+    /// distinguishes `max 5x` / `ultra` via `rateLimitTier` or `planDisplayName`.
+    static func claudePlan(from oauth: [String: Any]?, account: [String: Any]? = nil) -> String? {
+        let sub = nonEmpty(oauth?["subscriptionType"])
+        let rawTier = nonEmpty(oauth?["rateLimitTier"])
+            ?? (oauth == nil ? (nonEmpty(account?["userRateLimitTier"]) ?? nonEmpty(account?["organizationRateLimitTier"])) : nil)
+        if let tier = rawTier?.lowercased() {
+            if tier.contains("20x") || tier.contains("ultra") { return "ultra" }
+            if tier.contains("5x") { return "max 5x" }
+        }
+        if let display = nonEmpty(account?["planDisplayName"]) {
+            let lower = display.lowercased()
+            if sub == nil || sub?.lowercased() == lower || (sub?.lowercased() == "max" && lower.contains("ultra")) {
+                return lower
+            }
+        }
+        return sub
+    }
+
+    /// The Claude subscription type the credentials name (`pro`, `max`, `max 5x`, `ultra`, …).
     public func claudeSubscription(_ profile: CLIProfile, keychain: CLIKeychain) -> String? {
-        Self.nonEmpty(claudeOAuth(profile, keychain: keychain)?["subscriptionType"])
+        Self.claudePlan(from: claudeOAuth(profile, keychain: keychain), account: claudeOAuthAccount(profile))
     }
 
     /// A non-secret SHA-256 digest of `profile`'s current credentials, or `nil` when signed out.
@@ -347,7 +466,7 @@ extension CLIProfiles {
             let rexp = (o["refreshTokenExpiresAt"] as? NSNumber)?.stringValue ?? ""
             raw = "claude|\(key)|\(access)|\(refresh)|\(exp)|\(rexp)"
         case .codex:
-            guard let auth = codexAuth(profile) else { return nil }
+            guard let auth = codexAuth(profile, keychain: keychain) else { return nil }
             let tokens = auth["tokens"] as? [String: Any]
             let refresh = Self.nonEmpty(tokens?["refresh_token"]) ?? ""
             let access = Self.nonEmpty(tokens?["access_token"]) ?? ""

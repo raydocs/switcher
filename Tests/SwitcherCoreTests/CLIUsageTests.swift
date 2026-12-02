@@ -23,6 +23,7 @@ import Testing
         #expect(h.scopedWarning?.label == "week (Opus)")
         #expect(CLIUsage.headroom(q([w("5h", 100, resetsIn: 60)]), signedIn: true, now: now, lastActivity: nil).status == .out)
         #expect(CLIUsage.headroom(q([w("300m", 10, resetsIn: 60), w("spark 300m", 99, resetsIn: 60)]), signedIn: true, now: now, lastActivity: nil).status == .ok)
+        #expect(CLIUsage.headroom(q([w("30d", 82, resetsIn: 86400)]), signedIn: true, now: now, lastActivity: nil).tightest?.label == "30d")
     }
 
     @Test func unknownWithoutSignInDataOrMainWindow() {
@@ -38,19 +39,61 @@ import Testing
         let quiet = CLIUsage.headroom(quota, signedIn: true, now: now, lastActivity: now.addingTimeInterval(-1200))
         #expect(quiet.tightest?.label == "week")
         #expect(CLIUsage.current(quota, now: now, lastActivity: now.addingTimeInterval(-1200)).first == CLIQuotaWindow(label: "5h", usedPercent: 0, resetsAt: nil))
-        // Something ran after it, or nobody knows: the window is dropped, never guessed.
+        // Something ran after it, or nobody knows: the active window is dropped, never guessed.
         #expect(CLIUsage.current(quota, now: now, lastActivity: now.addingTimeInterval(-60)).map(\.label) == ["week"])
         #expect(CLIUsage.current(quota, now: now, lastActivity: nil).map(\.label) == ["week"])
+
+        // Inactive profile resets to 0% even while the active account kept bumping shared lastActivity
+        // after `reset`, as long as no switch happened at or after `reset`.
+        let switchedBefore = now.addingTimeInterval(-1200)
+        #expect(CLIUsage.current(quota, now: now, lastActivity: now.addingTimeInterval(-30), isActive: false, switchedAt: switchedBefore).first
+                == CLIQuotaWindow(label: "5h", usedPercent: 0, resetsAt: nil))
+        #expect(CLIUsage.current(quota, now: now, lastActivity: now.addingTimeInterval(-30), isActive: false, switchedAt: nil).first
+                == CLIQuotaWindow(label: "5h", usedPercent: 0, resetsAt: nil))
+        // If this profile was switched away after its reset and shared activity ran after the reset, drop instead of guessing.
+        let switchedAfter = now.addingTimeInterval(-120)
+        #expect(CLIUsage.current(quota, now: now, lastActivity: now.addingTimeInterval(-30), isActive: false, switchedAt: switchedAfter).map(\.label) == ["week"])
+    }
+
+    @Test func inactiveProfileReclaimsHeadroomAndWinsBestAfterReset() throws {
+        let box = CLIBox()
+        let profiles = CLIProfiles(env: box.env)
+        let def = profiles.defaultProfile(.codex)
+        let two = try profiles.add(.codex, name: "account2")
+        box.write(def.path + "/auth.json", box.json(["auth_mode": "chatgpt", "tokens": ["refresh_token": "r", "account_id": "a1"]]))
+        box.write(two.path + "/auth.json", box.json(["auth_mode": "chatgpt", "tokens": ["refresh_token": "r", "account_id": "a2"]]))
+
+        try profiles.setActive(two)
+        touch(box.env.pointer(.codex), now.addingTimeInterval(-3600))
+        box.write(box.home + "/.codex/history.jsonl", "{}\n")
+        touch(box.home + "/.codex/history.jsonl", now.addingTimeInterval(-15))
+
+        let cache = CLIQuotaCache(env: box.env)
+        // default hit 100% 5h ago and its 5h window reset 10 minutes ago (after the switch).
+        try cache.store(q([w("5h", 100, resetsIn: -600), w("week", 20, resetsIn: 86400)], age: 7200), for: def, accountKey: "a1")
+        // account2 is nearly exhausted right now.
+        try cache.store(q([w("5h", 92, resetsIn: 7200), w("week", 30, resetsIn: 86400)], age: 60), for: two, accountKey: "a2")
+
+        let report = CLIUsageReport.build(profiles: profiles, kinds: [.codex], now: now)
+        let codex = try #require(report.clis.first)
+        #expect(codex.best == "default")
+        #expect(codex.accounts[0].status == .ok)
+        #expect(codex.accounts[0].percentLeft == 80)
+        #expect(codex.accounts[0].windows.first == CLIUsageReport.Window(
+            label: "5h", usedPercent: 0, resetsAt: nil, resetSinceRead: true, pacePercent: nil))
     }
 
     @Test func paceIsTheShareOfTheWindowGoneBy() {
         #expect(CLIUsage.pace(w("5h", 0, resetsIn: 3600 * 4), now: now) == 20)
         #expect(CLIUsage.pace(w("week", 0, resetsIn: 7 * 86400 / 2), now: now) == 50)
+        #expect(CLIUsage.pace(w("30d", 0, resetsIn: 15 * 86400), now: now) == 50)
+        #expect(CLIUsage.duration(w("30d", 0, resetsIn: 86400)) == TimeInterval(30 * 86400))
         #expect(CLIUsage.pace(w("300m", 0, resetsIn: 150 * 60), now: now) == 50)
         #expect(CLIUsage.pace(w("5h", 0, resetsIn: nil), now: now) == nil)
         #expect(CLIUsage.pace(w("odd", 0, resetsIn: 60), now: now) == nil)
         let zeroMin = w("0m", 0, resetsIn: 60)
         #expect(!CLIUsage.isMain(zeroMin) && CLIUsage.duration(zeroMin) == nil)
+        #expect(CLIUsage.isMain(w("30d", 0, resetsIn: 60)))
     }
 
     @Test func scopePartsSplitsEveryWindowShape() {
@@ -58,10 +101,12 @@ import Testing
         #expect(CLIUsage.scopeParts("   ") == CLIUsage.ScopeParts(name: "", window: nil, isWeeklyModel: false))
         #expect(CLIUsage.scopeParts("5h") == CLIUsage.ScopeParts(name: "5h", window: nil, isWeeklyModel: false))
         #expect(CLIUsage.scopeParts("week") == CLIUsage.ScopeParts(name: "week", window: nil, isWeeklyModel: false))
+        #expect(CLIUsage.scopeParts("30d") == CLIUsage.ScopeParts(name: "30d", window: nil, isWeeklyModel: false))
         #expect(CLIUsage.scopeParts("45m") == CLIUsage.ScopeParts(name: "45m", window: nil, isWeeklyModel: false))
         #expect(CLIUsage.scopeParts("week (Opus)") == CLIUsage.ScopeParts(name: "Opus", window: nil, isWeeklyModel: true))
         #expect(CLIUsage.scopeParts("week ()") == CLIUsage.ScopeParts(name: "scoped", window: nil, isWeeklyModel: true))
         #expect(CLIUsage.scopeParts("Spark 45m") == CLIUsage.ScopeParts(name: "Spark", window: "45m", isWeeklyModel: false))
+        #expect(CLIUsage.scopeParts("Spark 30d") == CLIUsage.ScopeParts(name: "Spark", window: "30d", isWeeklyModel: false))
         #expect(CLIUsage.scopeParts("GPT-5.3-Codex-Spark 5h") == CLIUsage.ScopeParts(name: "GPT-5.3-Codex-Spark", window: "5h", isWeeklyModel: false))
         #expect(CLIUsage.scopeParts("Fast 5h week") == CLIUsage.ScopeParts(name: "Fast 5h", window: "week", isWeeklyModel: false))
         #expect(CLIUsage.scopeParts("Pro 5h") == CLIUsage.ScopeParts(name: "Pro", window: "5h", isWeeklyModel: false))
@@ -79,9 +124,11 @@ import Testing
 
     // MARK: Refresh rule
 
-    func s(_ id: String, active: Bool, seenAgo: TimeInterval?, triedAgo: TimeInterval? = nil, failures: Int = 0, signedIn: Bool = true) -> CLIRefreshState {
+    func s(_ id: String, active: Bool, seenAgo: TimeInterval?, triedAgo: TimeInterval? = nil, failures: Int = 0,
+           signedIn: Bool = true, crossedAgo: TimeInterval? = nil) -> CLIRefreshState {
         CLIRefreshState(id: id, isActive: active, signedIn: signedIn, observedAt: seenAgo.map { now.addingTimeInterval(-$0) },
-                        lastAttempt: triedAgo.map { now.addingTimeInterval(-$0) }, failures: failures)
+                        lastAttempt: triedAgo.map { now.addingTimeInterval(-$0) }, failures: failures,
+                        crossedResetAt: crossedAgo.map { now.addingTimeInterval(-$0) })
     }
 
     @Test func idleMeansNoReads() {
@@ -138,6 +185,30 @@ import Testing
         #expect(CLIRefreshPlan.due(waited, activeStatus: .ok, lastActivity: now, lowPower: false, now: now) == ["a"])
     }
 
+    @Test func crossedResetRefreshesOncePastGraceAndRespectsBackoff() {
+        // Observed 4 min ago, window reset 10s ago (> resetGrace): due immediately even inside 5-min minSpacing and without activity!
+        let beforeGrace = q([w("5h", 100, resetsIn: -2)], age: 240)
+        #expect(CLIRefreshPlan.crossedReset(in: beforeGrace, now: now) == nil)
+        let afterGrace = q([w("5h", 100, resetsIn: -10)], age: 240)
+        #expect(CLIRefreshPlan.crossedReset(in: afterGrace, now: now) == now.addingTimeInterval(-10))
+
+        let dueActive = [s("a", active: true, seenAgo: 120, triedAgo: 120, crossedAgo: 10)]
+        #expect(CLIRefreshPlan.due(dueActive, activeStatus: .out, lastActivity: now.addingTimeInterval(-600), lowPower: false, now: now) == ["a"])
+
+        // Already attempted after reset + grace: does not re-trigger within minSpacing (no loop).
+        let alreadyRetried = [s("a", active: true, seenAgo: 120, triedAgo: 2, crossedAgo: 10)]
+        #expect(CLIRefreshPlan.due(alreadyRetried, activeStatus: .out, lastActivity: now.addingTimeInterval(-600), lowPower: false, now: now).isEmpty)
+
+        // Inactive account with crossed reset becomes due when active is low/out, even before maxAge.
+        let inactiveCrossed = [s("a", active: true, seenAgo: 60, triedAgo: 60),
+                               s("b", active: false, seenAgo: 120, triedAgo: 120, crossedAgo: 10)]
+        #expect(CLIRefreshPlan.due(inactiveCrossed, activeStatus: .out, lastActivity: nil, lowPower: false, now: now) == ["b"])
+
+        // Failure/429 backoff still blocks crossed-reset automatic reads.
+        let backingOff = [s("a", active: true, seenAgo: 240, triedAgo: 120, failures: 2, crossedAgo: 10)]
+        #expect(CLIRefreshPlan.due(backingOff, activeStatus: .out, lastActivity: nil, lowPower: false, now: now).isEmpty)
+    }
+
     // MARK: Activity and the report
 
     func touch(_ path: String, _ date: Date) {
@@ -164,6 +235,17 @@ import Testing
         touch(box.home + "/.gemini/antigravity-cli/cache/projects.json", now.addingTimeInterval(-200))
         box.write(box.home + "/.gemini/antigravity-cli/conversations/conv-1.pb", "x")
         touch(box.home + "/.gemini/antigravity-cli/conversations/conv-1.pb", now.addingTimeInterval(-15))
+        #expect(CLIUsage.lastActivity(.agy, env: box.env, now: now) == now.addingTimeInterval(-15))
+
+        // Default profile shares keychain with Antigravity Desktop -> Desktop conversations count when no keyring marker exists.
+        box.write(box.home + "/.gemini/antigravity/conversations/ide-1.pb", "x")
+        touch(box.home + "/.gemini/antigravity/conversations/ide-1.pb", now.addingTimeInterval(-5))
+        #expect(CLIUsage.lastActivity(.agy, env: box.env, now: now) == now.addingTimeInterval(-5))
+
+        // Named profile is isolated -> Desktop conversations are ignored.
+        let profiles = CLIProfiles(env: box.env)
+        let named = try? profiles.add(.agy, name: "work")
+        try? profiles.setActive(named!)
         #expect(CLIUsage.lastActivity(.agy, env: box.env, now: now) == now.addingTimeInterval(-15))
     }
 
@@ -226,6 +308,39 @@ import Testing
         let codex = try #require(report.clis.first)
         #expect(codex.best == "default")
         #expect(codex.accounts[2].status == .unknown)
+    }
+
+    @Test func reportIncludesActiveResetPassesAndDropsExpiredOnes() throws {
+        let box = CLIBox()
+        let profiles = CLIProfiles(env: box.env)
+        let def = profiles.defaultProfile(.claude)
+        let two = try profiles.add(.claude, name: "account2")
+        box.write(box.home + "/.claude.json", box.json(["oauthAccount": ["accountUuid": "u1", "organizationUuid": "o1", "emailAddress": "one@example.com"]]))
+        box.write(two.path + "/.claude.json", box.json(["oauthAccount": ["accountUuid": "u2", "organizationUuid": "o2", "emailAddress": "two@example.com"]]))
+        let cache = CLIQuotaCache(env: box.env)
+        let activeExp = now.addingTimeInterval(86400)
+        try cache.store(
+            CLIQuota(windows: [CLIQuotaWindow(label: "5h", usedPercent: 50, resetsAt: now.addingTimeInterval(3600))],
+                     source: "usage endpoint", observedAt: now, plan: "ultra",
+                     resetPasses: [CLIResetPass(kind: .session, count: 2, expiresAt: activeExp),
+                                   CLIResetPass(kind: .weekly, count: 1, expiresAt: now.addingTimeInterval(-5))]),
+            for: def, accountKey: "u1:o1")
+        try cache.store(
+            CLIQuota(windows: [CLIQuotaWindow(label: "5h", usedPercent: 10, resetsAt: now.addingTimeInterval(3600))],
+                     source: "statusline", observedAt: now, plan: "pro",
+                     resetPasses: nil, unusedResetValidUntil: now.addingTimeInterval(3600)),
+            for: two, accountKey: "u2:o2")
+
+        let report = CLIUsageReport.build(profiles: profiles, kinds: [.claude], now: now)
+        let claude = try #require(report.clis.first)
+        #expect(claude.accounts[0].resetPasses == [CLIUsageReport.ResetPass(kind: "session", count: 2, expiresAt: activeExp)])
+        #expect(claude.accounts[0].holdsUnusedReset == true)
+        #expect(claude.accounts[1].resetPasses == nil)
+        #expect(claude.accounts[1].holdsUnusedReset == true)
+
+        let decoded = try JSONDecoder.iso.decode(CLIUsageReport.self, from: Data(report.json().utf8))
+        #expect(decoded.clis.first?.accounts[0].resetPasses == claude.accounts[0].resetPasses)
+        #expect(decoded.clis.first?.accounts[1].holdsUnusedReset == true)
     }
 }
 

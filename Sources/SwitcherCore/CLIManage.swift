@@ -80,12 +80,67 @@ extension CLIProfiles {
     }
 }
 
+/// Intercepts `BROWSER` for CLI OAuth sign-ins so Switcher captures the loopback-callback URL
+/// without automatically opening the user's default browser.
+public enum CLIBrowserCapture {
+    public static let openedURLEnv = "SWITCHER_OPENED_URL"
+
+    public struct Session: Sendable {
+        public let directory: String
+        public let openerScript: String
+        public let openedURLFile: String
+
+        public func cleanup() {
+            try? FileManager.default.removeItem(atPath: directory)
+        }
+    }
+
+    public static func prepare() throws -> Session {
+        let dir = (NSTemporaryDirectory() as NSString).appendingPathComponent("switcher-browser-\(UUID().uuidString)")
+        try FS.makePrivateDir(URL(fileURLWithPath: dir, isDirectory: true))
+        let opener = (dir as NSString).appendingPathComponent("opener.sh")
+        let urlFile = (dir as NSString).appendingPathComponent("opened-url")
+        let script = "#!/bin/sh\n[ -n \"${\(openedURLEnv):-}\" ] && printf '%s' \"$1\" > \"${\(openedURLEnv)}\"\nexit 0\n"
+        do {
+            try FS.atomicWrite(Data(script.utf8), to: URL(fileURLWithPath: opener))
+            guard chmod(opener, 0o700) == 0 else {
+                throw POSIXError.current("making \(opener) executable")
+            }
+        } catch {
+            try? FileManager.default.removeItem(atPath: dir)
+            throw error
+        }
+        return Session(directory: dir, openerScript: opener, openedURLFile: urlFile)
+    }
+
+    public static func readCapturedURL(at path: String) -> URL? {
+        guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return CLILoginRun.authorizationURL(in: trimmed)
+    }
+
+    /// Remove ambient variables that could redirect a Claude CLI child to another login or endpoint.
+    public static func cleanClaudeAmbientEnv(_ env: inout [String: String]) {
+        for key in Array(env.keys) where key.hasPrefix("ANTHROPIC_") || key.hasPrefix("CLAUDE_CODE_USE_") {
+            env.removeValue(forKey: key)
+        }
+        for key in [
+            "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES",
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+        ] {
+            env.removeValue(forKey: key)
+        }
+    }
+}
+
 /// The CLI's own sign-in (`claude auth login`, `codex login`, `AGY_CLI_CDE_AUTH_ACTION=login agy`)
-/// run in a profile's folder with no terminal: it opens the browser and waits for the callback.
-/// Output is kept (last 8 KiB) for an error message; stdin is empty. `cancel()` interrupts it the
-/// way Ctrl-C would.
+/// run in a profile's folder with no terminal: it prints or intercepts the browser sign-in URL and
+/// waits for the callback. Output is kept (last 8 KiB) for an error message. `cancel()` interrupts
+/// it the way Ctrl-C would.
 public final class CLILoginRun: @unchecked Sendable {
     public let profile: CLIProfile
+    public let autoOpenBrowser: Bool
     private let isLoginRun: Bool
     private let process = Process()
     private var readFD: Int32 = -1
@@ -95,17 +150,37 @@ public final class CLILoginRun: @unchecked Sendable {
     private var inputPipe: Pipe?
     private var codeSent = false
     private var agyLoginStage: String?
+    private var browserCapture: CLIBrowserCapture.Session?
     private var finalized = false
     private var finalizeError: String?
+
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    private static let loopbackSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 20
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.connectionProxyDictionary = [:]
+        return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+    }()
 
     public var promotionError: String? {
         lock.withLock { finalizeError }
     }
 
     public init(profile: CLIProfile, binary: String, arguments: [String]? = nil,
-                workingDirectory: String? = nil,
+                workingDirectory: String? = nil, autoOpenBrowser: Bool = false,
                 baseEnvironment: [String: String] = ProcessInfo.processInfo.environment) {
         self.profile = profile
+        self.autoOpenBrowser = autoOpenBrowser
         self.isLoginRun = (arguments == nil)
         let cwd = workingDirectory ?? Self.inferredHome(for: profile)
         process.executableURL = URL(fileURLWithPath: binary)
@@ -257,22 +332,44 @@ public final class CLILoginRun: @unchecked Sendable {
 
     public func start() throws {
         var staged: String?
-        if profile.kind == .agy, isLoginRun {
-            var env = process.environment ?? [:]
-            env.removeValue(forKey: CLIKind.agy.envVar)
-            env["AGY_CLI_CDE_AUTH_ACTION"] = "login"
-            env["SWITCHER_BYPASS"] = "1"
-            if !profile.isDefault {
-                let path = try Self.prepareAgyLoginStaging(for: profile)
-                staged = path
-                agyLoginStage = path
-                env["HOME"] = path
+        var capture: CLIBrowserCapture.Session?
+        var env = process.environment ?? [:]
+        if isLoginRun {
+            if profile.kind == .claude {
+                CLIBrowserCapture.cleanClaudeAmbientEnv(&env)
+            }
+            if profile.kind == .agy {
+                env.removeValue(forKey: CLIKind.agy.envVar)
+                env["AGY_CLI_CDE_AUTH_ACTION"] = "login"
+                env["SWITCHER_BYPASS"] = "1"
+                if !profile.isDefault {
+                    let path = try Self.prepareAgyLoginStaging(for: profile)
+                    staged = path
+                    agyLoginStage = path
+                    env["HOME"] = path
+                }
+            }
+            if !autoOpenBrowser, profile.kind == .claude || profile.kind == .codex {
+                env.removeValue(forKey: "BROWSER")
+                do {
+                    let session = try CLIBrowserCapture.prepare()
+                    capture = session
+                    lock.withLock { browserCapture = session }
+                    env["BROWSER"] = session.openerScript
+                    env[CLIBrowserCapture.openedURLEnv] = session.openedURLFile
+                } catch {
+                    if let staged {
+                        agyLoginStage = nil
+                        try? Self.finalizeAgyLoginStaging(loginHome: staged, for: profile, succeeded: false)
+                    }
+                    throw error
+                }
             }
             process.environment = env
         }
         let out = Pipe()
-        if profile.kind.signInReadsCode, isLoginRun {
-            // agy prints an authorization URL and reads the code from its input; keep that open.
+        if (profile.kind.signInReadsCode || profile.kind == .claude), isLoginRun {
+            // agy reads the code from stdin; Claude Code also accepts code#state on stdin if browser callback fails.
             let input = Pipe()
             inputPipe = input
             process.standardInput = input
@@ -295,6 +392,10 @@ public final class CLILoginRun: @unchecked Sendable {
         } catch {
             out.fileHandleForReading.readabilityHandler = nil
             pipe = nil
+            if let capture {
+                lock.withLock { browserCapture = nil }
+                capture.cleanup()
+            }
             if let staged {
                 agyLoginStage = nil
                 try? Self.finalizeAgyLoginStaging(loginHome: staged, for: profile, succeeded: false)
@@ -329,13 +430,19 @@ public final class CLILoginRun: @unchecked Sendable {
     private func finishAfterExit(succeeded: Bool) {
         pipe?.fileHandleForReading.readabilityHandler = nil
         drain()
-        let stage: String? = lock.withLock {
-            guard !finalized else { return nil }
+        let (stage, capture, input): (String?, CLIBrowserCapture.Session?, Pipe?) = lock.withLock {
+            guard !finalized else { return (nil, nil, nil) }
             finalized = true
             let s = agyLoginStage
             agyLoginStage = nil
-            return s
+            let c = browserCapture
+            browserCapture = nil
+            let inp = inputPipe
+            inputPipe = nil
+            return (s, c, inp)
         }
+        try? input?.fileHandleForWriting.close()
+        capture?.cleanup()
         if let stage {
             do {
                 try Self.finalizeAgyLoginStaging(loginHome: stage, for: profile, succeeded: succeeded)
@@ -389,19 +496,105 @@ public final class CLILoginRun: @unchecked Sendable {
         finishAfterExit(succeeded: false)
     }
 
-    /// The authorization URL agy printed (nil until it has, or for CLIs that open the browser themselves).
-    public var authorizationURL: URL? {
-        Self.authorizationURL(in: output())
+    /// The URL captured from the `BROWSER` interception script (contains loopback `redirect_uri`),
+    /// or nil if not captured yet.
+    public var capturedBrowserURL: URL? {
+        guard let path = lock.withLock({ browserCapture?.openedURLFile }) else { return nil }
+        return CLIBrowserCapture.readCapturedURL(at: path)
     }
 
-    /// The first Google authorization URL in `text`.
+    /// The authorization URL the CLI printed or passed to `BROWSER` (prefers the intercepted
+    /// browser URL so loopback callback works automatically).
+    public var authorizationURL: URL? {
+        capturedBrowserURL ?? Self.authorizationURL(in: output())
+    }
+
+    /// The loopback callback port parsed from `authorizationURL`'s `redirect_uri`, if any.
+    public var callbackPort: Int? {
+        guard let authURL = authorizationURL,
+              let comps = URLComponents(url: authURL, resolvingAgainstBaseURL: false),
+              let redirect = comps.queryItems?.first(where: { $0.name == "redirect_uri" })?.value,
+              let redirComps = URLComponents(string: redirect),
+              let host = redirComps.host?.lowercased(),
+              host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]",
+              let port = redirComps.port else { return nil }
+        return port
+    }
+
+    /// Forward a pasted loopback callback URL to the waiting CLI listener, or submit a pasted
+    /// `code#state` / authorization code to the running CLI's stdin.
+    public func submitPaste(_ raw: String) async throws {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw SwitcherError.message("paste the authorization code or callback URL")
+        }
+        if let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https"
+        {
+            if profile.kind == .agy {
+                guard submitAuthorizationCode(trimmed) else {
+                    throw SwitcherError.message("that address does not carry a code")
+                }
+                return
+            }
+            guard let expectedPort = callbackPort,
+                  let host = url.host?.lowercased(),
+                  host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]",
+                  url.port == expectedPort,
+                  let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  comps.queryItems?.contains(where: { $0.name == "code" && !($0.value ?? "").isEmpty }) == true
+            else {
+                throw SwitcherError.message("that address isn't from this sign-in (expected localhost:\(callbackPort.map(String.init) ?? "?") with code=)")
+            }
+            var target = comps
+            target.scheme = "http"
+            target.host = "127.0.0.1"
+            target.port = expectedPort
+            guard let targetURL = target.url else {
+                throw SwitcherError.message("invalid callback URL")
+            }
+            let req = URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+            let (_, response) = try await Self.loopbackSession.data(for: req)
+            if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+                throw SwitcherError.message("CLI callback listener returned HTTP \(http.statusCode)")
+            }
+            return
+        }
+        if profile.kind == .claude {
+            let parts = trimmed.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty,
+                  !trimmed.contains(where: { $0.isWhitespace }) else {
+                throw SwitcherError.message("paste the code#state shown on the page, or the full localhost callback URL")
+            }
+            let handle: FileHandle? = lock.withLock {
+                guard process.isRunning, let input = inputPipe else { return nil }
+                return input.fileHandleForWriting
+            }
+            guard let handle else { throw SwitcherError.message("this sign-in has ended") }
+            try handle.write(contentsOf: Data((trimmed + "\n").utf8))
+            return
+        }
+        if profile.kind == .agy {
+            guard submitAuthorizationCode(trimmed) else {
+                throw SwitcherError.message("invalid authorization code")
+            }
+            return
+        }
+        throw SwitcherError.message("paste the full localhost callback URL")
+    }
+
+    /// The first OAuth authorization URL in `text` (agy, Claude Code or Codex).
     public static func authorizationURL(in text: String) -> URL? {
-        let plain = text.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression)
+        let plain = text.replacingOccurrences(of: "\u{1B}\\[[0-9;?]*[A-Za-z]", with: "", options: .regularExpression)
         for token in plain.split(whereSeparator: { $0.isWhitespace }) {
-            let t = String(token)
-            guard t.hasPrefix("https://accounts.google.com/"), let url = URL(string: t),
-                  url.scheme == "https", url.host == "accounts.google.com" else { continue }
-            return url
+            let t = String(token).trimmingCharacters(in: CharacterSet(charactersIn: "\"'<>()[]"))
+            guard t.hasPrefix("https://"), let url = URL(string: t),
+                  url.scheme == "https", let host = url.host?.lowercased() else { continue }
+            if host == "accounts.google.com" { return url }
+            if url.path.hasSuffix("/oauth/authorize"),
+               host == "claude.ai" || host == "claude.com" || host == "platform.claude.com" || host == "auth.openai.com" {
+                return url
+            }
         }
         return nil
     }
@@ -446,6 +639,7 @@ public final class CLILoginRun: @unchecked Sendable {
 
     deinit {
         pipe?.fileHandleForReading.readabilityHandler = nil
+        browserCapture?.cleanup()
         if let stage = agyLoginStage {
             try? FileManager.default.removeItem(atPath: stage)
         }

@@ -174,7 +174,7 @@ enum Snapshot {
         ]
         let antigravityRows = [
             s.antigravity(1, "ada@lovelace.dev", current: true, quota: s.quota(
-                plan: "Google AI Ultra Lite", gemini: (34, 12), claude: (78, 41), argon: 6, resetHours: 2.4, minutesAgo: 3)),
+                plan: "Google AI Ultra 5x", gemini: (34, 12), claude: (78, 41), argon: 6, resetHours: 2.4, minutesAgo: 3)),
             s.antigravity(2, "studio@lovelace.dev", alias: "studio", quota: s.quota(
                 plan: "Google AI Pro", gemini: (96, 58), claude: (100, 72), argon: 0, resetHours: 0.7, minutesAgo: 12,
                 problem: "The quota service answered 503 (try again later).")),
@@ -214,7 +214,7 @@ enum Snapshot {
                 ]),
                 CLIBoard(kind: .agy, shimInstalled: installed, commandFound: true, rows: [
                     s.cli(.agy, 1, "default", "ada@lovelace.dev", plan: "Google AI Pro", active: true, usage: (34, 12, 2.4, 3)),
-                    s.cli(.agy, 2, "studio", "studio@lovelace.dev", plan: "Google AI Ultra Lite", usage: (8, 22, 4.0, 9)),
+                    s.cli(.agy, 2, "studio", "studio@lovelace.dev", plan: "Google AI Ultra 5x", usage: (8, 22, 4.0, 9)),
                 ]),
             ]
         }

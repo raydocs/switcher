@@ -29,12 +29,13 @@ public enum CLIUsage {
     /// A reading older than this is shown with its age and marked stale.
     public static let staleAfter: TimeInterval = 30 * 60
 
-    /// The 5-hour and weekly windows, and Codex's unprefixed ones (`300m`, …). Model-scoped windows
+    /// The 5-hour, weekly, and 30-day windows, and Codex's unprefixed ones (`300m`, `30d`, …). Model-scoped windows
     /// (`week (Opus)`) and other Codex/Antigravity buckets (`<name> 5h`, `Claude week`, …) are not main windows.
     public static func isMain(_ w: CLIQuotaWindow) -> Bool {
-        if w.label == "5h" || w.label == "week" { return true }
-        guard w.label.hasSuffix("m"), let m = Int(w.label.dropLast()) else { return false }
-        return m > 0
+        if w.label == "5h" || w.label == "week" || w.label == "30d" { return true }
+        if w.label.hasSuffix("m"), let m = Int(w.label.dropLast()) { return m > 0 }
+        if w.label.hasSuffix("d"), let d = Int(w.label.dropLast()) { return d > 0 }
+        return false
     }
 
     /// How long a window lasts, from its label.
@@ -44,10 +45,12 @@ public enum CLIUsage {
         switch last {
         case "5h": return 5 * 3600
         case "week": return 7 * 86400
+        case "30d": return 30 * 86400
         default:
             if trimmed.hasPrefix("week") { return 7 * 86400 }
-            guard last.hasSuffix("m"), let m = Int(last.dropLast()), m > 0 else { return nil }
-            return TimeInterval(m) * 60
+            if last.hasSuffix("m"), let m = Int(last.dropLast()), m > 0 { return TimeInterval(m) * 60 }
+            if last.hasSuffix("d"), let d = Int(last.dropLast()), d > 0 { return TimeInterval(d) * 86400 }
+            return nil
         }
     }
 
@@ -86,21 +89,34 @@ public enum CLIUsage {
     }
 
     /// The windows as they stand now. A window whose reset time has passed is back to 0 % when
-    /// nothing of this CLI ran since that reset (`lastActivity`); when something did, or nobody
-    /// knows, the window is dropped rather than guessed.
-    public static func current(_ quota: CLIQuota, now: Date, lastActivity: Date?) -> [CLIQuotaWindow] {
-        quota.windows.compactMap { current($0, now: now, lastActivity: lastActivity) }
+    /// nothing ran since that reset (`lastActivity` for the active account, or `switchedAt` when an
+    /// inactive account was last pointed to); otherwise the window is dropped rather than guessed.
+    public static func current(_ quota: CLIQuota, now: Date, lastActivity: Date?,
+                               isActive: Bool = true, switchedAt: Date? = nil) -> [CLIQuotaWindow] {
+        quota.windows.compactMap { current($0, now: now, lastActivity: lastActivity, isActive: isActive, switchedAt: switchedAt) }
     }
 
-    public static func current(_ w: CLIQuotaWindow, now: Date, lastActivity: Date?) -> CLIQuotaWindow? {
+    public static func current(_ w: CLIQuotaWindow, now: Date, lastActivity: Date?,
+                               isActive: Bool = true, switchedAt: Date? = nil) -> CLIQuotaWindow? {
         guard let reset = w.resetsAt, reset <= now else { return w }
+        if !isActive {
+            let pointerMovedSinceReset = switchedAt.map { $0 >= reset } ?? false
+            if !pointerMovedSinceReset {
+                return CLIQuotaWindow(label: w.label, usedPercent: 0, resetsAt: nil)
+            }
+            if let last = lastActivity, last < reset {
+                return CLIQuotaWindow(label: w.label, usedPercent: 0, resetsAt: nil)
+            }
+            return nil
+        }
         guard let last = lastActivity, last < reset else { return nil }
         return CLIQuotaWindow(label: w.label, usedPercent: 0, resetsAt: nil)
     }
 
-    public static func headroom(_ quota: CLIQuota?, signedIn: Bool, now: Date, lastActivity: Date?) -> CLIHeadroom {
+    public static func headroom(_ quota: CLIQuota?, signedIn: Bool, now: Date, lastActivity: Date?,
+                                isActive: Bool = true, switchedAt: Date? = nil) -> CLIHeadroom {
         guard signedIn, let quota else { return .unknown }
-        let windows = current(quota, now: now, lastActivity: lastActivity)
+        let windows = current(quota, now: now, lastActivity: lastActivity, isActive: isActive, switchedAt: switchedAt)
         let scoped = windows.filter { !isMain($0) && $0.usedPercent >= scopedWarnAt }.max { $0.usedPercent < $1.usedPercent }
         guard let tight = windows.filter(isMain).max(by: { $0.usedPercent < $1.usedPercent }) else {
             return CLIHeadroom(status: .unknown, tightest: nil, percentLeft: nil, scopedWarning: scoped)
@@ -128,15 +144,28 @@ public enum CLIUsage {
         return pick?.id
     }
 
+    public static func pointerChangedAt(_ kind: CLIKind, env: CLIEnv) -> Date? {
+        FS.mtime(URL(fileURLWithPath: env.pointer(kind)))
+    }
+
     /// When this CLI last did anything, by the modification time of files it writes on every
     /// prompt or turn. They are shared by every account (links into the default folder), so this
     /// is when any account last ran. Only `stat`s; nothing is read.
     /// Claude: `history.jsonl`. Codex: `history.jsonl` and the newest session file of today and
-    /// yesterday (`sessions/YYYY/MM/DD`, local dates). Antigravity CLI: `antigravity-cli/conversations`
-    /// and `antigravity-cli/cache/projects.json`.
+    /// yesterday (`sessions/YYYY/MM/DD`, local dates). Antigravity CLI: `antigravity-cli/conversations`,
+    /// `antigravity-cli/cache/projects.json`, plus `antigravity/conversations` when `default` shares
+    /// the login keychain with Antigravity Desktop.
     public static func lastActivity(_ kind: CLIKind, env: CLIEnv, now: Date = Date()) -> Date? {
         let root = env.defaultFolder(kind)
         var dates: [Date] = []
+        func collectDirectoryMtimes(_ dir: String) {
+            if let d = FS.mtime(URL(fileURLWithPath: dir)) { dates.append(d) }
+            if let names = try? FileManager.default.contentsOfDirectory(atPath: dir) {
+                for n in names where !n.hasPrefix(".") {
+                    if let d = FS.mtime(URL(fileURLWithPath: dir + "/" + n)) { dates.append(d) }
+                }
+            }
+        }
         switch kind {
         case .claude:
             if let d = FS.mtime(URL(fileURLWithPath: root + "/history.jsonl")) { dates.append(d) }
@@ -158,16 +187,26 @@ public enum CLIUsage {
             if !active.isDefault { folders.append(active.path) }
             for folder in folders {
                 if let d = FS.mtime(URL(fileURLWithPath: folder + "/antigravity-cli/cache/projects.json")) { dates.append(d) }
-                let conv = folder + "/antigravity-cli/conversations"
-                if let d = FS.mtime(URL(fileURLWithPath: conv)) { dates.append(d) }
-                if let names = try? FileManager.default.contentsOfDirectory(atPath: conv) {
-                    for n in names where !n.hasPrefix(".") {
-                        if let d = FS.mtime(URL(fileURLWithPath: conv + "/" + n)) { dates.append(d) }
-                    }
+                collectDirectoryMtimes(folder + "/antigravity-cli/conversations")
+            }
+            if active.isDefault {
+                let marker = root + "/antigravity-cli/cache/antigravity-keyring-unavailable"
+                let isolatedCLI = FS.mtime(URL(fileURLWithPath: marker)).map { abs(now.timeIntervalSince($0)) < 3600 } ?? false
+                if !isolatedCLI {
+                    collectDirectoryMtimes(root + "/antigravity/conversations")
                 }
             }
         }
         return dates.max()
+    }
+
+    /// Non-expired saved limit-reset passes, else whether `.claude.json` reports an unused reset without breakdown.
+    public static func activeResets(_ quota: CLIQuota?, now: Date) -> (passes: [CLIResetPass], hasUnattributedReset: Bool) {
+        guard let quota else { return ([], false) }
+        let active = (quota.resetPasses ?? []).filter { $0.count > 0 && ($0.expiresAt.map { $0 > now } ?? true) }
+        if !active.isEmpty { return (active, false) }
+        if quota.resetPasses != nil { return ([], false) }
+        return ([], quota.unusedResetValidUntil.map { $0 > now } ?? false)
     }
 }
 
@@ -183,32 +222,51 @@ public struct CLIRefreshState: Equatable, Sendable {
     public var lastAttempt: Date?
     /// Failed reads in a row. A rate limit (HTTP 429) counts as many, so it waits the longest.
     public var failures: Int
+    /// Latest window `resetsAt` crossed since `observedAt`, once `resetGrace` has elapsed.
+    public var crossedResetAt: Date?
 
-    public init(id: String, isActive: Bool, signedIn: Bool, observedAt: Date?, lastAttempt: Date? = nil, failures: Int = 0) {
+    public init(id: String, isActive: Bool, signedIn: Bool, observedAt: Date?, lastAttempt: Date? = nil, failures: Int = 0, crossedResetAt: Date? = nil) {
         self.id = id
         self.isActive = isActive
         self.signedIn = signedIn
         self.observedAt = observedAt
         self.lastAttempt = lastAttempt
         self.failures = failures
+        self.crossedResetAt = crossedResetAt
     }
 }
 
 /// Which accounts to read in the background. The rule keeps reads (a request, or a `codex
 /// app-server` process) to when the numbers can have changed:
 /// - only the active account, and only when this CLI ran since its reading, or the reading is
-///   older than `maxAge` (the same account may be used on another computer);
+///   older than `maxAge` (the same account may be used on another computer), or a cached reset passed;
 /// - the other accounts only while the active one is low or out (to show where to go), at most
-///   every `maxAge`;
-/// - never twice within `minSpacing`, and after failures 5 min doubling to an hour.
+///   every `maxAge` or once after a cached reset passes;
+/// - never twice within `minSpacing` unless a reset boundary just passed, and after failures 5 min doubling to an hour.
 /// Low Power Mode doubles every interval.
 public enum CLIRefreshPlan {
     public static let minSpacing: TimeInterval = 5 * 60
     public static let maxAge: TimeInterval = 30 * 60
     public static let backoffBase: TimeInterval = 5 * 60
     public static let backoffMax: TimeInterval = 60 * 60
+    /// Small buffer past `resetsAt` so upstream clock skew does not return pre-reset numbers.
+    public static let resetGrace: TimeInterval = 5
     /// The failure count a rate limit sets: its backoff is the maximum.
     public static let rateLimitedFailures = 8
+
+    public static func crossedReset(in quota: CLIQuota?, now: Date) -> Date? {
+        guard let quota else { return nil }
+        return quota.windows.compactMap(\.resetsAt)
+            .filter { quota.observedAt < $0 && $0.addingTimeInterval(resetGrace) <= now }
+            .max()
+    }
+
+    public static func resetReady(crossedResetAt: Date?, lastAttempt: Date?, now: Date) -> Bool {
+        guard let r = crossedResetAt else { return false }
+        let readyAt = r.addingTimeInterval(resetGrace)
+        guard readyAt <= now else { return false }
+        return lastAttempt.map { $0 < readyAt } ?? true
+    }
 
     public static func backoff(failures: Int) -> TimeInterval {
         guard failures > 0 else { return 0 }
@@ -227,14 +285,13 @@ public enum CLIRefreshPlan {
         let factor: Double = lowPower ? 2 : 1
         return accounts.filter { a in
             guard a.signedIn else { return false }
-            if let last = a.lastAttempt {
-                let wait = max(minSpacing * factor, backoff(failures: a.failures) * factor)
-                if max(0, now.timeIntervalSince(last)) < wait { return false }
-            }
+            if backingOff(lastAttempt: a.lastAttempt, failures: a.failures, lowPower: lowPower, now: now) { return false }
+            let crossedReady = resetReady(crossedResetAt: a.crossedResetAt, lastAttempt: a.lastAttempt, now: now)
+            if !crossedReady, let last = a.lastAttempt, max(0, now.timeIntervalSince(last)) < minSpacing * factor { return false }
             guard let seen = a.observedAt else { return a.isActive || activeStatus == .low || activeStatus == .out }
             let old = max(0, now.timeIntervalSince(seen)) >= maxAge * factor
-            if a.isActive { return old || (lastActivity.map { $0 > seen } ?? false) }
-            return (activeStatus == .low || activeStatus == .out) && old
+            if a.isActive { return crossedReady || old || (lastActivity.map { $0 > seen } ?? false) }
+            return (activeStatus == .low || activeStatus == .out) && (crossedReady || old)
         }.map(\.id)
     }
 }
@@ -252,6 +309,12 @@ public struct CLIUsageReport: Codable, Equatable, Sendable {
         public var resetSinceRead: Bool
         /// Where an even pace would be now, in percent.
         public var pacePercent: Double?
+    }
+
+    public struct ResetPass: Codable, Equatable, Sendable {
+        public var kind: String
+        public var count: Int
+        public var expiresAt: Date?
     }
 
     public struct Account: Codable, Equatable, Sendable {
@@ -272,6 +335,8 @@ public struct CLIUsageReport: Codable, Equatable, Sendable {
         public var tightest: String?
         public var scopedWarning: String?
         public var windows: [Window]
+        public var resetPasses: [ResetPass]?
+        public var holdsUnusedReset: Bool?
     }
 
     public struct CLI: Codable, Equatable, Sendable {
@@ -296,6 +361,7 @@ public struct CLIUsageReport: Codable, Equatable, Sendable {
         let clis = kinds.map { kind -> CLI in
             let activity = CLIUsage.lastActivity(kind, env: profiles.env, now: now)
             let active = profiles.active(kind).path
+            let switchedAt = CLIUsage.pointerChangedAt(kind, env: profiles.env)
             var heads: [(id: String, headroom: CLIHeadroom)] = []
             let accounts = profiles.list(kind).enumerated().map { i, p -> Account in
                 let identity = profiles.identity(p, keychain: keychain)
@@ -316,21 +382,27 @@ public struct CLIUsageReport: Codable, Equatable, Sendable {
                         isIn = p.isDefault ? (identity != nil) : (profiles.signIn(p, keychain: MemoryCLIKeychain()).state == .signedIn)
                     }
                 }
-                let quota = isIn ? cache.quota(for: p, accountKey: identity?.accountKey) : nil
-                let head = CLIUsage.headroom(quota, signedIn: isIn, now: now, lastActivity: activity)
                 let isActive = p.path == active
+                let quota = isIn ? cache.quota(for: p, accountKey: identity?.accountKey) : nil
+                let head = CLIUsage.headroom(quota, signedIn: isIn, now: now, lastActivity: activity, isActive: isActive, switchedAt: switchedAt)
                 heads.append((p.name, head))
                 let windows = (quota?.windows ?? []).compactMap { read -> Window? in
-                    guard let w = CLIUsage.current(read, now: now, lastActivity: activity) else { return nil }
+                    guard let w = CLIUsage.current(read, now: now, lastActivity: activity, isActive: isActive, switchedAt: switchedAt) else { return nil }
                     return Window(label: w.label, usedPercent: w.usedPercent, resetsAt: w.resetsAt,
                                   resetSinceRead: read.resetsAt != nil && w.resetsAt == nil, pacePercent: CLIUsage.pace(w, now: now).map { ($0 * 10).rounded() / 10 })
                 }
+                let resets = CLIUsage.activeResets(quota, now: now)
+                let reportPasses: [ResetPass]? = resets.passes.isEmpty
+                    ? nil
+                    : resets.passes.map { ResetPass(kind: $0.kind.rawValue, count: $0.count, expiresAt: $0.expiresAt) }
+                let holdsReset: Bool? = (!resets.passes.isEmpty || resets.hasUnattributedReset) ? true : nil
                 return Account(number: i + 1, name: p.name, email: identity?.email, isDefault: p.isDefault, active: isActive,
                                signedIn: checked, plan: quota?.plan ?? identity?.plan, source: quota?.source,
                                observedAt: quota?.observedAt,
                                stale: quota.map { now.timeIntervalSince($0.observedAt) > CLIUsage.staleAfter } ?? false,
                                error: errors[p.id], status: head.status, percentLeft: head.percentLeft,
-                               tightest: head.tightest?.label, scopedWarning: head.scopedWarning?.label, windows: windows)
+                               tightest: head.tightest?.label, scopedWarning: head.scopedWarning?.label, windows: windows,
+                               resetPasses: reportPasses, holdsUnusedReset: holdsReset)
             }
             return CLI(cli: kind.rawValue, lastActivity: activity, best: CLIUsage.best(heads), accounts: accounts)
         }

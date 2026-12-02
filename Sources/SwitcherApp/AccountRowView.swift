@@ -61,7 +61,17 @@ struct AccountRowView: View {
     private var highlighted: Bool { hovering || forcedHover || focused }
     private var isTarget: Bool { model.job?.provider == provider && model.job?.target == row.id }
     private var sitsOut: Bool { row.slot.disabled }
-    private var hasDetail: Bool { row.quota != nil || !row.canSwitch || row.probablyExpired }
+    private var hasDetail: Bool { row.quota != nil || claudeResetSummary != nil || !row.canSwitch || row.probablyExpired }
+
+    private var claudeResetSummary: String? {
+        guard provider == .claude else { return nil }
+        let target = row.id.lowercased()
+        guard let cliRow = model.cliBoard(.claude)?.rows.first(where: { r in
+            r.signIn.isGood && r.accountKey?.split(separator: ":").first.map({ $0.lowercased() }) == target
+        }) else { return nil }
+        let resets = CLIUsage.activeResets(cliRow.quota, now: Date())
+        return L.cliResetSummary(passes: resets.passes, hasUnattributed: resets.hasUnattributedReset)
+    }
 
     var body: some View {
         Group {
@@ -85,6 +95,19 @@ struct AccountRowView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     titleLine
                     if provider == .antigravity, let quota = row.quota { AntigravityQuotaLines(quota: quota) }
+                    if let resetSummary = claudeResetSummary {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.counterclockwise.circle")
+                                .foregroundStyle(.secondary)
+                            Text(resetSummary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .help(L.t("Saved rate-limit reset. Run /limit-reset in Claude Code to use one.",
+                                  "攒下的限额重置券。在 Claude Code 里运行 /limit-reset 即可使用。"))
+                    }
                     if !row.canSwitch && !row.isCurrent {
                         Note(symbol: "info.circle", text: L.t(
                             "No saved sign-in yet. Choose Add Account and sign in to it once.",

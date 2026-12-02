@@ -51,10 +51,35 @@ final class QuotaBox {
         write(p.path + "/.claude.json", #"{"oauthAccount":{"accountUuid":"\#(uuid)","organizationUuid":"o","emailAddress":"x@example.com"}}"#)
     }
 
-    func credentials(_ p: CLIProfile, expiresIn: TimeInterval = 3600) {
+    func credentials(_ p: CLIProfile, expiresIn: TimeInterval = 3600, rateLimitTier: String? = nil) {
         let ms = Int((now.timeIntervalSince1970 + expiresIn) * 1000)
-        keychain.items[claudeKeychainService(configDir: p.envValue)] =
-            #"{"claudeAiOauth":{"accessToken":"\#(Self.token)","refreshToken":"rt-SECRET","expiresAt":\#(ms),"subscriptionType":"max"}}"#
+        var oauth: [String: Any] = [
+            "accessToken": Self.token,
+            "refreshToken": "rt-SECRET",
+            "expiresAt": ms,
+            "subscriptionType": "max",
+        ]
+        if let rateLimitTier { oauth["rateLimitTier"] = rateLimitTier }
+        let data = try! JSONSerialization.data(withJSONObject: ["claudeAiOauth": oauth])
+        keychain.items[claudeKeychainService(configDir: p.envValue)] = String(decoding: data, as: UTF8.self)
+    }
+
+    func claudeCache(_ p: CLIProfile, accountUUID: String, cachedUUID: String? = nil, age: TimeInterval, five: TimeInterval = 3600, seven: TimeInterval = 86_400) {
+        let ms = Int(now.addingTimeInterval(-age).timeIntervalSince1970 * 1000)
+        let f = ISO8601DateFormatter()
+        let doc: [String: Any] = [
+            "oauthAccount": ["accountUuid": accountUUID, "organizationUuid": "o", "emailAddress": "x@example.com"],
+            "cachedUsageUtilization": [
+                "accountUuid": cachedUUID ?? accountUUID,
+                "fetchedAtMs": ms,
+                "utilization": [
+                    "five_hour": ["utilization": 28, "resets_at": f.string(from: now.addingTimeInterval(five))],
+                    "seven_day": ["utilization": 14, "resets_at": f.string(from: now.addingTimeInterval(seven))],
+                ],
+            ],
+        ]
+        let data = try! JSONSerialization.data(withJSONObject: doc)
+        write(profiles.env.claudeJSON(p), String(decoding: data, as: UTF8.self))
     }
 
     /// A statusline copy captured `age` seconds ago; windows reset `five`/`seven` seconds from now.
@@ -68,8 +93,8 @@ final class QuotaBox {
         """)
     }
 
-    func read(_ p: CLIProfile) async throws -> CLIQuota {
-        try await ClaudeCodeQuota.read(profile: p, profiles: profiles, keychain: keychain, http: http, now: now)
+    func read(_ p: CLIProfile, preferEndpoint: Bool = false) async throws -> CLIQuota {
+        try await ClaudeCodeQuota.read(profile: p, profiles: profiles, keychain: keychain, http: http, preferEndpoint: preferEndpoint, now: now)
     }
 }
 
@@ -150,9 +175,47 @@ final class QuotaBox {
         #expect(q.windows[0].resetsAt == ISO8601DateFormatter().date(from: "2026-11-12T05:00:00Z"))
         #expect(q.windows[1].resetsAt == ISO8601DateFormatter.lenient("2026-11-15T00:00:00.000Z"))
 
-        // Finding #20: empty or whitespace model display_name/surface falls back to "week (scoped)", never "week ()".
+        // Finding #20: empty or whitespace model display_name falls back to "week (scoped)", never "week ()".
         b.http.body = Data(#"{"limits":[{"kind":"weekly_scoped","percent":40,"scope":{"model":{"id":"  ","display_name":""}}}]}"#.utf8)
         #expect(try await b.read(p).windows.map(\.label) == ["week (scoped)"])
+
+        // Surface sub-limits are excluded while model-scoped Fable limits (new & named shapes) are kept.
+        b.http.body = Data(#"""
+        {"limits":[
+          {"kind":"session","percent":10,"resets_at":"2026-11-12T05:00:00Z"},
+          {"kind":"weekly_scoped","percent":99,"scope":{"surface":"claude_code_review","model":{"display_name":"Sonnet"}}},
+          {"kind":"weekly_scoped","percent":25,"scope":{"model":{"id":"fable","display_name":"Fable"}}}
+        ]}
+        """#.utf8)
+        #expect(try await b.read(p).windows.map(\.label) == ["5h", "week (Fable)"])
+    }
+
+    @Test func claudeCacheAndMaxRateLimitTiers() async throws {
+        let b = QuotaBox(), p = b.claude()
+        b.credentials(p, rateLimitTier: "default_claude_max_5x")
+        b.claudeCache(p, accountUUID: "acct-A", age: 60)
+        let fresh = try await b.read(p)
+        #expect(fresh.source == "claude cache")
+        #expect(fresh.plan == "max 5x")
+        #expect(fresh.windows.map(\.label) == ["5h", "week"])
+        #expect(fresh.windows[0].usedPercent == 28)
+        #expect(b.http.calls.isEmpty)
+
+        // Stale cache falls back only when HTTP fails; mismatched accountUuid is ignored.
+        b.credentials(p, rateLimitTier: "default_claude_max_20x")
+        b.claudeCache(p, accountUUID: "acct-A", age: 600)
+        b.http.fail = true
+        let fallback = try await b.read(p)
+        #expect(fallback.source == "claude cache")
+        #expect(fallback.plan == "ultra")
+
+        b.claudeCache(p, accountUUID: "acct-A", cachedUUID: "acct-OTHER", age: 60)
+        await #expect(throws: CLIQuotaError.self) { try await b.read(p) }
+
+        // Expired token is still reported even with fresh .claude.json cache.
+        b.credentials(p, expiresIn: -1)
+        b.claudeCache(p, accountUUID: "acct-A", age: 10)
+        await #expect(throws: CLIQuotaError.signInExpired) { try await b.read(p) }
     }
 
     @Test func endpointNamedShape() async throws {
@@ -171,9 +234,102 @@ final class QuotaBox {
         b.http.body = Data(Self.namedShape.utf8)
         _ = try await b.read(p)
         #expect(b.http.calls.count == 1)
-        #expect(b.http.calls[0].url.absoluteString == "https://api.anthropic.com/api/oauth/usage")
+        #expect(b.http.calls[0].url.absoluteString == "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1")
         #expect(b.http.calls[0].headers["Authorization"] == "Bearer \(QuotaBox.token)")
         #expect(b.http.calls[0].headers["anthropic-beta"] == "oauth-2025-04-20")
+        #expect(b.http.calls[0].headers["Content-Type"] == "application/json")
+        #expect(b.http.calls[0].headers["User-Agent"] == ClaudeCodeQuota.userAgent)
+    }
+
+    @Test func parsesCedarEmberResetPassesAndUnusedResetCache() async throws {
+        let b = QuotaBox(), p = b.claude()
+        b.credentials(p)
+        let f = ISO8601DateFormatter()
+        let expLater = f.string(from: b.now.addingTimeInterval(5 * 86_400))
+        let expEarlier = f.string(from: b.now.addingTimeInterval(2 * 86_400))
+        let expired = f.string(from: b.now.addingTimeInterval(-60))
+        b.http.body = Data("""
+        {
+          "five_hour": {"utilization": 40, "resets_at": null},
+          "cedar_ember": {
+            "eligible": true,
+            "grants": [
+              {"id": "g1", "type": "session", "resets_left": 2, "ends_at": "\(expLater)", "paused": false, "usable_now": true},
+              {"id": "g2", "clears": ["five_hour"], "resets_left": 0, "usable_now": true, "ends_at": "\(expEarlier)"},
+              {"id": "g3", "gives_back_weekly": true, "resets_left": 1, "usable_now": true},
+              {"id": "g4", "type": "weekly", "resets_left": 1, "paused": true},
+              {"id": "g5", "type": "full", "resets_left": 3, "ends_at": "\(expired)"}
+            ]
+          }
+        }
+        """.utf8)
+        let q = try await b.read(p)
+        #expect(q.resetPasses == [
+            CLIResetPass(kind: .session, count: 3, expiresAt: b.now.addingTimeInterval(2 * 86_400).roundedToSecond),
+            CLIResetPass(kind: .fable, count: 1, expiresAt: nil),
+        ])
+
+        // Eligible false / missing grants -> authoritatively empty ([]), while "unavailable" or absent cedar_ember -> nil.
+        b.http.body = Data(#"{"five_hour":{"utilization":10,"resets_at":null},"cedar_ember":{"eligible":false,"ineligible_reason":"no_grant","grants":[{"id":"g1","type":"session","resets_left":2}]}}"#.utf8)
+        #expect(try await b.read(p).resetPasses == [])
+        b.http.body = Data(#"{"five_hour":{"utilization":10,"resets_at":null},"cedar_ember":{"eligible":false,"ineligible_reason":"unavailable"}}"#.utf8)
+        #expect(try await b.read(p).resetPasses == nil)
+        b.http.body = Data(#"{"five_hour":{"utilization":10,"resets_at":null}}"#.utf8)
+        #expect(try await b.read(p).resetPasses == nil)
+
+        // Passive statusline read picks up unusedLimitResetStatusCache from .claude.json only when UUID & dates match.
+        b.statusline(p, age: 60)
+        let checkedMs = Int(b.now.addingTimeInterval(-30).timeIntervalSince1970 * 1000)
+        let validUntil = b.now.addingTimeInterval(2 * 86_400).roundedToSecond
+        let cacheDoc: [String: Any] = [
+            "oauthAccount": ["accountUuid": "acct-A", "organizationUuid": "o", "emailAddress": "x@example.com"],
+            "unusedLimitResetStatusCache": [
+                "accountUuid": "acct-A",
+                "holdsUnusedReset": true,
+                "checkedAt": checkedMs,
+                "validUntil": Int(validUntil.timeIntervalSince1970 * 1000),
+            ],
+        ]
+        b.write(b.profiles.env.claudeJSON(p), String(decoding: try JSONSerialization.data(withJSONObject: cacheDoc), as: UTF8.self))
+        let passiveHolds = try await b.read(p)
+        #expect(passiveHolds.resetPasses == nil)
+        #expect(passiveHolds.unusedResetValidUntil == validUntil)
+
+        let noneDoc: [String: Any] = [
+            "oauthAccount": ["accountUuid": "acct-A", "organizationUuid": "o", "emailAddress": "x@example.com"],
+            "unusedLimitResetStatusCache": ["accountUuid": "acct-A", "holdsUnusedReset": false, "checkedAt": checkedMs],
+        ]
+        b.write(b.profiles.env.claudeJSON(p), String(decoding: try JSONSerialization.data(withJSONObject: noneDoc), as: UTF8.self))
+        let passiveNone = try await b.read(p)
+        #expect(passiveNone.resetPasses == [])
+        #expect(passiveNone.unusedResetValidUntil == nil)
+
+        // Mismatched accountUuid -> unknown (neither holds nor authoritatively empty).
+        let wrongDoc: [String: Any] = [
+            "oauthAccount": ["accountUuid": "acct-B", "organizationUuid": "o", "emailAddress": "x@example.com"],
+            "unusedLimitResetStatusCache": ["accountUuid": "acct-A", "holdsUnusedReset": true, "checkedAt": checkedMs, "validUntil": Int(validUntil.timeIntervalSince1970 * 1000)],
+        ]
+        b.write(b.profiles.env.claudeJSON(p), String(decoding: try JSONSerialization.data(withJSONObject: wrongDoc), as: UTF8.self))
+        let passiveWrong = try await b.read(p)
+        #expect(passiveWrong.resetPasses == nil && passiveWrong.unusedResetValidUntil == nil)
+
+        // preferEndpoint queries cedar_ember directly even when statusline is fresh, and falls back if HTTP fails.
+        b.credentials(p)
+        b.statusline(p, age: 30)
+        b.http.calls.removeAll()
+        b.http.body = Data(#"{"five_hour":{"utilization":20,"resets_at":null},"cedar_ember":{"eligible":true,"grants":[{"id":"g1","type":"session","resets_left":1,"usable_now":true}]}}"#.utf8)
+        let skippedEndpoint = try await b.read(p, preferEndpoint: false)
+        #expect(skippedEndpoint.source == "statusline")
+        #expect(b.http.calls.isEmpty)
+
+        let forcedEndpoint = try await b.read(p, preferEndpoint: true)
+        #expect(forcedEndpoint.source == "usage endpoint")
+        #expect(forcedEndpoint.resetPasses == [CLIResetPass(kind: .session, count: 1, expiresAt: nil)])
+        #expect(b.http.calls.count == 1)
+
+        b.http.fail = true
+        let fallbackToFresh = try await b.read(p, preferEndpoint: true)
+        #expect(fallbackToFresh.source == "statusline")
     }
 
     // Review finding 6: a response for an account that changed mid-read is not accepted.
@@ -295,7 +451,21 @@ final class QuotaBox {
         }
     }
 
-    static let ambient = ["PATH": "/usr/bin", "CLAUDE_CODE_OAUTH_TOKEN": "x", "ANTHROPIC_API_KEY": "y", "CLAUDE_CONFIG_DIR": "/elsewhere", "HOME": "/h"]
+    static let ambient = [
+        "PATH": "/usr/bin",
+        "CLAUDE_CODE_OAUTH_TOKEN": "x",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN": "rt",
+        "CLAUDE_CODE_OAUTH_SCOPES": "user:profile",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR": "/sec",
+        "CLAUDECODE": "1",
+        "CLAUDE_CODE_ENTRYPOINT": "cli",
+        "ANTHROPIC_API_KEY": "y",
+        "ANTHROPIC_BASE_URL": "https://proxy.example",
+        "CLAUDE_CODE_USE_BEDROCK": "1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_CONFIG_DIR": "/elsewhere",
+        "HOME": "/h",
+    ]
 
     @Test func profileRunsWithItsOwnConfigDirAndACleanEnvironment() {
         let b = QuotaBox(), p = b.claude(), runs = Runs()
@@ -305,13 +475,19 @@ final class QuotaBox {
         #expect(runs.calls.count == 1)
         let c = runs.calls[0]
         #expect(c.file == "/bin/claude")
-        #expect(c.args == ["-p", "reply with exactly: ok", "--model", "haiku", "--no-session-persistence", "--setting-sources", "",
-                           "--strict-mcp-config", "--tools", "", "--disable-slash-commands"])
+        #expect(c.args == ["-p", "/usage", "--output-format", "json", "--no-session-persistence", "--setting-sources", "",
+                           "--strict-mcp-config", "--tools", ""])
         #expect(c.env["CLAUDE_CONFIG_DIR"] == p.path)
-        #expect(c.env["CLAUDE_CODE_OAUTH_TOKEN"] == nil && c.env["ANTHROPIC_API_KEY"] == nil)
+        #expect(c.env["CLAUDE_CODE_OAUTH_TOKEN"] == nil && c.env["CLAUDE_CODE_OAUTH_REFRESH_TOKEN"] == nil)
+        #expect(c.env["CLAUDE_CODE_OAUTH_SCOPES"] == nil && c.env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == nil)
+        #expect(c.env["CLAUDECODE"] == nil && c.env["CLAUDE_CODE_ENTRYPOINT"] == nil)
+        #expect(c.env["ANTHROPIC_API_KEY"] == nil && c.env["ANTHROPIC_BASE_URL"] == nil && c.env["CLAUDE_CODE_USE_BEDROCK"] == nil)
+        #expect(c.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == nil)
+        #expect(c.env["SWITCHER_BYPASS"] == "1")
+        #expect(c.env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1")
         #expect(c.env["PATH"] == "/usr/bin" && c.env["HOME"] == "/h")
         #expect(c.cwd == NSTemporaryDirectory())
-        #expect(c.timeout == 20)
+        #expect(c.timeout == 45)
     }
 
     @Test func defaultProfileLeavesTheVariableUnset() {
@@ -322,31 +498,56 @@ final class QuotaBox {
         #expect(runs.calls[0].env["CLAUDE_CODE_OAUTH_TOKEN"] == nil)
     }
 
-    @Test func throttledPerProfileForThirtyMinutes() {
+    @Test func throttledPerProfileForTenMinutesUnlessForced() {
         let b = QuotaBox(), p = b.claude("a"), other = b.claude("b"), runs = Runs()
         let state = b.root.path + "/state"
-        func renew(_ p: CLIProfile, at: TimeInterval) -> Bool {
+        func renew(_ p: CLIProfile, at: TimeInterval, force: Bool = false) -> Bool {
             ClaudeCodeQuota.renewLogin(profile: p, claudeBinary: "/bin/claude", stateDir: state, now: b.now.addingTimeInterval(at),
-                                       environment: [:], run: runs.run)
+                                       force: force, environment: [:], run: runs.run)
         }
         #expect(renew(p, at: 0))
-        #expect(!renew(p, at: 29 * 60))
-        #expect(renew(other, at: 29 * 60))
-        #expect(renew(p, at: 31 * 60))
-        #expect(runs.calls.count == 3)
+        #expect(!renew(p, at: 9 * 60))
+        #expect(renew(other, at: 9 * 60))
+        #expect(renew(p, at: 11 * 60))
+        #expect(!renew(p, at: 15 * 60))
+        #expect(renew(p, at: 15 * 60, force: true))
+        #expect(runs.calls.count == 4)
     }
 
-    @Test func aFailedRunStillCountsAsAnAttempt() {
+    @Test func failedRunDoesNotLockOutRetries() {
         let b = QuotaBox(), p = b.claude(), runs = Runs()
         runs.fail = true
         let state = b.root.path + "/state"
         #expect(!ClaudeCodeQuota.renewLogin(profile: p, claudeBinary: "/bin/claude", stateDir: state, now: b.now, environment: [:], run: runs.run))
         runs.fail = false
-        #expect(!ClaudeCodeQuota.renewLogin(profile: p, claudeBinary: "/bin/claude", stateDir: state, now: b.now.addingTimeInterval(60), environment: [:], run: runs.run))
-        #expect(runs.calls.count == 1)
-        // Finding #22: a backward clock jump (future timestamp on disk) does not lock out renewLogin.
-        #expect(ClaudeCodeQuota.renewLogin(profile: p, claudeBinary: "/bin/claude", stateDir: state, now: b.now.addingTimeInterval(-3600), environment: [:], run: runs.run))
+        // Retrying immediately after a failed run succeeds without waiting 10 minutes.
+        #expect(ClaudeCodeQuota.renewLogin(profile: p, claudeBinary: "/bin/claude", stateDir: state, now: b.now.addingTimeInterval(1), environment: [:], run: runs.run))
         #expect(runs.calls.count == 2)
+        // Backward clock jump (future marker on disk) also does not lock out renewLogin.
+        #expect(ClaudeCodeQuota.renewLogin(profile: p, claudeBinary: "/bin/claude", stateDir: state, now: b.now.addingTimeInterval(-3600), environment: [:], run: runs.run))
+        #expect(runs.calls.count == 3)
+    }
+
+    @Test func canAutoRenewChecksRefreshTokenAndExpiry() {
+        let b = QuotaBox(), p = b.claude()
+        // Valid refresh token (no expiry field) -> true
+        let validNoExp = #"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":100}}"#
+        b.keychain.items[claudeKeychainService(configDir: p.envValue)] = validNoExp
+        #expect(ClaudeCodeQuota.canAutoRenew(profile: p, profiles: b.profiles, keychain: b.keychain, now: b.now))
+
+        // Valid refresh token with future refreshTokenExpiresAt -> true
+        let futureMs = Int((b.now.timeIntervalSince1970 + 86_400) * 1000)
+        b.keychain.items[claudeKeychainService(configDir: p.envValue)] = #"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":100,"refreshTokenExpiresAt":\#(futureMs)}}"#
+        #expect(ClaudeCodeQuota.canAutoRenew(profile: p, profiles: b.profiles, keychain: b.keychain, now: b.now))
+
+        // Expired refreshTokenExpiresAt -> false
+        let pastMs = Int((b.now.timeIntervalSince1970 - 60) * 1000)
+        b.keychain.items[claudeKeychainService(configDir: p.envValue)] = #"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":100,"refreshTokenExpiresAt":\#(pastMs)}}"#
+        #expect(!ClaudeCodeQuota.canAutoRenew(profile: p, profiles: b.profiles, keychain: b.keychain, now: b.now))
+
+        // Missing refreshToken -> false
+        b.keychain.items[claudeKeychainService(configDir: p.envValue)] = #"{"claudeAiOauth":{"accessToken":"a","expiresAt":100}}"#
+        #expect(!ClaudeCodeQuota.canAutoRenew(profile: p, profiles: b.profiles, keychain: b.keychain, now: b.now))
     }
 }
 
@@ -429,6 +630,22 @@ final class QuotaBox {
         let q2 = try await CodexQuota.read(profile: p, codexBinary: "codex", now: b.now, timeout: 10,
                                            spawn: spawns.spawn(script: script(in: b, limits: blankLimit)))
         #expect(q2.windows.map(\.label) == ["60m"])
+
+        let thirtyDay = #"{"rateLimits":{"limitId":"codex","primary":{"usedPercent":15,"windowDurationMins":43200,"resetsAt":1802592000}}}"#
+        let q3 = try await CodexQuota.read(profile: p, codexBinary: "codex", now: b.now, timeout: 10,
+                                           spawn: spawns.spawn(script: script(in: b, limits: thirtyDay)))
+        #expect(q3.windows.map(\.label) == ["30d"])
+    }
+
+    @Test func readsKeyringBackedProfile() async throws {
+        let b = QuotaBox(), p = b.codex(), spawns = Spawns()
+        b.write(p.path + "/config.toml", "cli_auth_credentials_store = \"keyring\"\n")
+        let key = "\(codexKeychainService)/\(codexKeychainAccount(path: p.path))"
+        b.keychain.items[key] = #"{"auth_mode":"chatgpt","tokens":{"account_id":"acct-kc","refresh_token":"rt-SECRET"}}"#
+        let q = try await CodexQuota.read(profile: p, codexBinary: "codex", profiles: b.profiles, keychain: b.keychain,
+                                          now: b.now, timeout: 10, spawn: spawns.spawn(script: script(in: b, account: #"{"type":"chatgpt","planType":"free"}"#)))
+        #expect(q.plan == "free")
+        #expect(q.windows.count == 2)
     }
 
     @Test func accountIDFromJWTClaimAndOpenAIAPIKeyStripped() async throws {
@@ -527,6 +744,90 @@ final class QuotaBox {
             try await CodexQuota.read(profile: p, codexBinary: "codex", now: b.now, timeout: 10, spawn: spawns.spawn(script: path))
         }
     }
+
+    @Test func unusedZeroPercentWindowDropsPlaceholderResetWhileNonZeroKeepsIt() async throws {
+        let b = QuotaBox(), p = b.codex(), spawns = Spawns()
+        signIn(p, box: b)
+        let limits = """
+        {"rateLimits":{"limitId":"codex","primary":{"usedPercent":0,"windowDurationMins":300,"resetsAt":1800003600},\
+        "secondary":{"usedPercent":0.4,"windowDurationMins":10080,"resetsAt":1800090000}}}
+        """
+        let q = try await CodexQuota.read(profile: p, codexBinary: "codex", now: b.now, timeout: 10,
+                                          spawn: spawns.spawn(script: script(in: b, limits: limits)))
+        #expect(q.windows == [
+            CLIQuotaWindow(label: "5h", usedPercent: 0, resetsAt: nil),
+            CLIQuotaWindow(label: "week", usedPercent: 0.4, resetsAt: Date(timeIntervalSince1970: 1_800_090_000)),
+        ])
+    }
+
+    final class ScriptedHTTP: HTTPGetter, @unchecked Sendable {
+        let lock = NSLock()
+        var handler: ((URL, [String: String]) async throws -> (Int, Data))?
+        var calls: [(url: URL, headers: [String: String])] = []
+
+        func get(_ url: URL, headers: [String: String]) async throws -> (Int, Data) {
+            lock.withLock { calls.append((url, headers)) }
+            guard let handler else { return (500, Data()) }
+            return try await handler(url, headers)
+        }
+    }
+
+    @Test func savedResetCreditsAreReadRefreshedOn401AndNonFatalOnError() async throws {
+        let b = QuotaBox(), p = b.codex(), spawns = Spawns()
+        b.write(p.path + "/auth.json", #"{"auth_mode":"chatgpt","tokens":{"account_id":"acct-1","access_token":"at-initial","refresh_token":"rt-SECRET"}}"#)
+
+        let f = ISO8601DateFormatter()
+        let expLater = f.string(from: b.now.addingTimeInterval(5 * 86_400))
+        let expSoon = f.string(from: b.now.addingTimeInterval(2 * 86_400))
+        let expired = f.string(from: b.now.addingTimeInterval(-60))
+
+        let http = ScriptedHTTP()
+        http.handler = { url, headers in
+            if headers["Authorization"] == "Bearer at-initial" {
+                return (401, Data())
+            }
+            return (200, Data("""
+            {"available_count":99,"credits":[
+              {"status":"available","expires_at":"\(expLater)"},
+              {"status":"available","expires_at":"\(expSoon)"},
+              {"status":"available","expires_at":"\(expired)"},
+              {"status":"used","expires_at":"\(expSoon)"},
+              {"status":"available","expires_at":null}
+            ]}
+            """.utf8))
+        }
+        // App-server refreshes access_token in auth.json mid-read, triggering one retry with the new token.
+        let refreshAuth = #"printf '%s' '{"auth_mode":"chatgpt","tokens":{"account_id":"acct-1","access_token":"at-refreshed","refresh_token":"rt-SECRET"}}' > "$CODEX_HOME/auth.json""#
+        let q = try await CodexQuota.read(profile: p, codexBinary: "codex", profiles: b.profiles, keychain: b.keychain, http: http,
+                                          now: b.now, timeout: 10, spawn: spawns.spawn(script: script(in: b, afterLimits: refreshAuth)))
+        #expect(http.calls.count == 2)
+        #expect(http.calls[0].url == CodexQuota.resetCreditsURL)
+        #expect(http.calls[0].headers["ChatGPT-Account-Id"] == "acct-1")
+        #expect(http.calls[0].headers["OpenAI-Beta"] == "codex-1")
+        #expect(http.calls[1].headers["Authorization"] == "Bearer at-refreshed")
+        #expect(q.resetPasses == [CLIResetPass(kind: .credit, count: 3, expiresAt: b.now.addingTimeInterval(2 * 86_400).roundedToSecond)])
+
+        // Transient failure on reset credits never fails CodexQuota.read itself (yields resetPasses == nil).
+        let failing = ScriptedHTTP()
+        failing.handler = { _, _ in throw URLError(.timedOut) }
+        let qNoCredits = try await CodexQuota.read(profile: p, codexBinary: "codex", profiles: b.profiles, keychain: b.keychain, http: failing,
+                                                   now: b.now, timeout: 10, spawn: spawns.spawn(script: script(in: b)))
+        #expect(qNoCredits.resetPasses == nil)
+        #expect(qNoCredits.windows.count == 2)
+
+        // Authoritatively redeemed empty list clears previously stored resetPasses in CLIQuotaCache.
+        let cache = CLIQuotaCache(env: b.env)
+        try cache.store(q, for: p, accountKey: "acct-1")
+        try cache.store(qNoCredits, for: p, accountKey: "acct-1")
+        #expect(cache.quota(for: p, accountKey: "acct-1")?.resetPasses == q.resetPasses)
+
+        failing.handler = { _, _ in (200, Data(#"{"credits":[{"status":"used"}]}"#.utf8)) }
+        let redeemed = try await CodexQuota.read(profile: p, codexBinary: "codex", profiles: b.profiles, keychain: b.keychain, http: failing,
+                                                 now: b.now, timeout: 10, spawn: spawns.spawn(script: script(in: b)))
+        #expect(redeemed.resetPasses == [])
+        try cache.store(redeemed, for: p, accountKey: "acct-1")
+        #expect(cache.quota(for: p, accountKey: "acct-1")?.resetPasses == [])
+    }
 }
 
 @Suite struct CLIQuotaCacheTests {
@@ -557,6 +858,34 @@ final class QuotaBox {
         #expect(!text.contains("@"))
         var st = stat()
         #expect(stat(path, &st) == 0 && (st.st_mode & 0o777) == 0o600)
+    }
+
+    @Test func cachePreservesResetPassesAcrossPassiveReadsOnlyForSameAccount() throws {
+        let b = QuotaBox(), p = b.claude()
+        let cache = CLIQuotaCache(env: b.env)
+        let activePass = CLIResetPass(kind: .session, count: 2, expiresAt: b.now.addingTimeInterval(3600))
+        let expiredPass = CLIResetPass(kind: .weekly, count: 1, expiresAt: b.now.addingTimeInterval(-10))
+        let fromEndpoint = CLIQuota(windows: [CLIQuotaWindow(label: "5h", usedPercent: 30, resetsAt: nil)],
+                                    source: "usage endpoint", observedAt: b.now, plan: "max 5x",
+                                    resetPasses: [activePass, expiredPass])
+        try cache.store(fromEndpoint, for: p, accountKey: "A:o")
+
+        // A passive statusline reading (`resetPasses: nil`) for the same account preserves active passes and drops expired ones.
+        let fromStatusline = CLIQuota(windows: [CLIQuotaWindow(label: "5h", usedPercent: 35, resetsAt: nil)],
+                                      source: "statusline", observedAt: b.now.addingTimeInterval(60), plan: "max 5x")
+        try cache.store(fromStatusline, for: p, accountKey: "A:o")
+        #expect(cache.quota(for: p, accountKey: "A:o")?.resetPasses == [activePass])
+
+        // An authoritatively empty read (`resetPasses: []`) clears previously stored passes.
+        let cleared = CLIQuota(windows: [CLIQuotaWindow(label: "5h", usedPercent: 0, resetsAt: nil)],
+                               source: "usage endpoint", observedAt: b.now.addingTimeInterval(120), plan: "max 5x", resetPasses: [])
+        try cache.store(cleared, for: p, accountKey: "A:o")
+        #expect(cache.quota(for: p, accountKey: "A:o")?.resetPasses == [])
+
+        // Switching to another account in the same profile never inherits old passes.
+        try cache.store(fromEndpoint, for: p, accountKey: "A:o")
+        try cache.store(fromStatusline, for: p, accountKey: "B:o")
+        #expect(cache.quota(for: p, accountKey: "B:o")?.resetPasses == nil)
     }
 
     // Review 2 finding 3: the app reads Claude and Codex at once; no writer drops another's entry.
@@ -610,6 +939,58 @@ final class QuotaBox {
         let workEntry = try #require(report.clis.first?.accounts.first { $0.name == "work" })
         #expect(workEntry.windows.isEmpty)
     }
+
+    @Test func syncsFreshQuotaBetweenAntigravityDesktopAndAgyCLIByEmail() async throws {
+        let b = QuotaBox()
+        let named = try b.profiles.add(.agy, name: "work")
+        b.write(named.path + "/antigravity-cli/antigravity-oauth-token",
+                #"{"token":{"access_token":"a","refresh_token":"r-1"},"id_token_email":"Ada@Example.com"}"#)
+        let def = b.profiles.defaultProfile(.agy)
+        b.keychain.items["gemini/antigravity"] = #"{"token":{"access_token":"b","refresh_token":"r-2"},"id_token_email":"other@example.com"}"#
+
+        let cache = CLIQuotaCache(env: b.env)
+        let newer = b.now
+        let older = b.now.addingTimeInterval(-600)
+        let desktopQuotas: [String: AntigravityQuota] = [
+            "ada@example.com": AntigravityQuota(
+                plan: "Google AI Pro",
+                buckets: [QuotaBucket(pool: .gemini5h, used: 33, resetsAt: newer.addingTimeInterval(3600))],
+                fetchedAt: newer,
+                problem: nil),
+            "other@example.com": AntigravityQuota(
+                plan: "Free",
+                buckets: [QuotaBucket(pool: .gemini5h, used: 10, resetsAt: nil)],
+                fetchedAt: older,
+                problem: "HTTP 503"),
+        ]
+        cache.syncFromAntigravity(desktopQuotas, profiles: b.profiles, keychain: b.keychain)
+        #expect(cache.quota(for: named, accountKey: "ada@example.com")?.windows.first?.usedPercent == 33)
+        // Errored desktop reading does not overwrite or create CLI quota.
+        #expect(cache.quota(for: def, accountKey: "other@example.com") == nil)
+
+        // AntigravityUsage.syncFromCLI skips creating desktop cache when Desktop has neither cache nor roster.
+        let desktopEnv = Env(home: b.root)
+        let agyUsage = AntigravityUsage(env: desktopEnv)
+        let cliFresh = CLIQuota(
+            windows: [CLIQuotaWindow(label: "5h", usedPercent: 12, resetsAt: newer.addingTimeInterval(7200))],
+            source: "google cloud code",
+            observedAt: newer.addingTimeInterval(120),
+            plan: "Google AI Pro")
+        agyUsage.syncFromCLI(email: "ada@example.com", quota: cliFresh)
+        #expect(!FileManager.default.fileExists(atPath: agyUsage.cacheURL.path))
+
+        // Once Desktop tracks an account or cache, fresher CLI quota backfills it; older CLI quota never downgrades it.
+        try Roster.edit(desktopEnv) { $0.join(.antigravity, account: "ada@example.com", email: "ada@example.com") }
+        agyUsage.syncFromCLI(email: "ada@example.com", quota: cliFresh)
+        #expect(agyUsage.cached()["ada@example.com"]?.bucket(.gemini5h)?.used == 12)
+        let cliOlder = CLIQuota(
+            windows: [CLIQuotaWindow(label: "5h", usedPercent: 99, resetsAt: nil)],
+            source: "google cloud code",
+            observedAt: older,
+            plan: "Free")
+        agyUsage.syncFromCLI(email: "ada@example.com", quota: cliOlder)
+        #expect(agyUsage.cached()["ada@example.com"]?.bucket(.gemini5h)?.used == 12)
+    }
 }
 
 private extension Date {
@@ -633,6 +1014,39 @@ private extension Date {
         let alive = kill(pid, 0) == 0
         if alive { kill(pid, SIGKILL) }
         #expect(!alive)
+    }
+
+    @Test func defaultRunCapturesJSONErrorAndSanitizesStderr() throws {
+        let box = CLIBox()
+        let jsonErrScript = box.top + "/fake-json-err"
+        box.write(jsonErrScript, """
+        #!/bin/sh
+        printf '{"type":"result","is_error":true,"result":"OAuth token revoked for sk-ant-oat01-SECRET123"}\\n'
+        exit 0
+        """, mode: 0o755)
+        do {
+            try ClaudeCodeQuota.defaultRun(jsonErrScript, [], box.top, ["PATH": "/usr/bin:/bin"], 5)
+            Issue.record("expected JSON is_error to throw")
+        } catch let err as CLIQuotaError {
+            let desc = err.errorDescription ?? ""
+            #expect(desc.contains("OAuth token revoked"))
+            #expect(!desc.contains("SECRET123"))
+            #expect(desc.contains("[redacted]"))
+        }
+
+        let stderrScript = box.top + "/fake-stderr-err"
+        box.write(stderrScript, """
+        #!/bin/sh
+        echo "connection failed to api.anthropic.com" >&2
+        exit 1
+        """, mode: 0o755)
+        do {
+            try ClaudeCodeQuota.defaultRun(stderrScript, [], box.top, ["PATH": "/usr/bin:/bin"], 5)
+            Issue.record("expected non-zero exit to throw")
+        } catch let err as CLIQuotaError {
+            let desc = err.errorDescription ?? ""
+            #expect(desc.contains("connection failed to api.anthropic.com"))
+        }
     }
 }
 
@@ -687,6 +1101,29 @@ private extension Date {
         } catch let e as CLIQuotaError {
             #expect(e.isRateLimited)
         }
+
+        // Ineligibility from loadCodeAssist surfaces the reason directly without querying quota.
+        final class Flag: @unchecked Sendable {
+            let lock = NSLock()
+            var value = false
+            func set() { lock.withLock { value = true } }
+        }
+        let quotaQueried = Flag()
+        await #expect(throws: CLIQuotaError.unavailable("Antigravity is not available in your country.")) {
+            try await AgyCLIQuota.read(profile: named, profiles: b.profiles, keychain: b.keychain, send: { req in
+                let url = req.url!.absoluteString
+                if url.hasSuffix("/token") {
+                    return (Data(#"{"access_token":"fresh","expires_in":3600}"#.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+                if url.hasSuffix("loadCodeAssist") {
+                    let body = #"{"currentTier":{"id":"standard-tier"},"ineligibleTiers":[{"tierId":"free-tier","reasonMessage":"Antigravity is not available in your country."}]}"#
+                    return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+                quotaQueried.set()
+                return (Data(), HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!)
+            }, now: b.now)
+        }
+        #expect(!quotaQueried.lock.withLock { quotaQueried.value })
 
         // Token swap mid-read is rejected.
         await #expect(throws: CLIQuotaError.unavailable("the account changed during the read; try again")) {

@@ -277,4 +277,131 @@ import Testing
         let left2 = try FileManager.default.contentsOfDirectory(atPath: pDir.path + "/antigravity-cli")
         #expect(!left2.contains { $0.hasPrefix(".login-home-") })
     }
+
+    @Test func claudeLoginInterceptsBrowserCleansEnvAndForwardsCallbackOrCode() async throws {
+        let box = CLIBox()
+        let profiles = CLIProfiles(env: box.env)
+        let p = try profiles.add(.claude, name: "work")
+        let envDump = box.top + "/env.txt"
+        let browserFileDump = box.top + "/browser-path.txt"
+        let fakeClaude = box.top + "/fake-claude"
+        box.write(fakeClaude, """
+        #!/usr/bin/env python3
+        import http.server, os, subprocess, sys, threading, urllib.parse
+
+        with open("\(envDump)", "w") as f:
+            for k in ["ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "BROWSER"]:
+                f.write(f"{k}={os.environ.get(k, '<unset>')}\\n")
+
+        browser = os.environ.get("BROWSER", "")
+        with open("\(browserFileDump)", "w") as f:
+            f.write(browser)
+
+        got = threading.Event()
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "https://platform.claude.com/oauth/code/success")
+                self.end_headers()
+                got.set()
+            def log_message(self, *args): pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        print("Open manual: https://platform.claude.com/oauth/authorize?code=true&state=manual1", flush=True)
+        redir = urllib.parse.quote(f"http://localhost:{port}/callback", safe="")
+        subprocess.run([browser, f"https://claude.com/cai/oauth/authorize?code=true&redirect_uri={redir}&state=s1"], check=True)
+        assert got.wait(timeout=10)
+        srv.shutdown()
+        """, mode: 0o755)
+
+        let ambient = [
+            "HOME": box.home,
+            "PATH": "/usr/bin:/bin",
+            "BROWSER": "/usr/bin/open",
+            "ANTHROPIC_BASE_URL": "https://proxy.example",
+            "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-ambient",
+            "CLAUDE_CODE_USE_BEDROCK": "1",
+            "CLAUDECODE": "1",
+            "CLAUDE_CODE_ENTRYPOINT": "cli",
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR": "/other",
+        ]
+        let run = CLILoginRun(profile: p, binary: fakeClaude, workingDirectory: box.home, autoOpenBrowser: false, baseEnvironment: ambient)
+        try run.start()
+
+        var captured: URL?
+        for _ in 0..<100 where captured == nil {
+            captured = run.capturedBrowserURL
+            if captured == nil { try await Task.sleep(nanoseconds: 50_000_000) }
+        }
+        let url = try #require(captured)
+        #expect(url.host == "claude.com")
+        // Prefers captured localhost-callback URL over printed manual URL.
+        #expect(run.authorizationURL == url)
+        let port = try #require(run.callbackPort)
+        #expect(port > 0)
+
+        // Rejects wrong port and non-loopback host, accepts matching loopback callback URL.
+        await #expect(throws: (any Error).self) {
+            try await run.submitPaste("http://localhost:\(port + 1)/callback?code=c1")
+        }
+        await #expect(throws: (any Error).self) {
+            try await run.submitPaste("https://evil.example:\(port)/callback?code=c1")
+        }
+        try await run.submitPaste("http://localhost:\(port)/callback?code=c1&state=s1")
+        #expect(run.wait() == 0)
+
+        let dumpedEnv = try #require(box.read(envDump))
+        for k in ["ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_SECURESTORAGE_CONFIG_DIR"] {
+            #expect(dumpedEnv.contains("\(k)=<unset>"), "expected \(k) unset in:\n\(dumpedEnv)")
+        }
+        let openerPath = try #require(box.read(browserFileDump))
+        #expect(openerPath.contains("switcher-browser-"))
+        let captureDir = (openerPath as NSString).deletingLastPathComponent
+        #expect(!FS.exists(URL(fileURLWithPath: captureDir)), "browser capture temp dir should be cleaned up")
+
+        // When autoOpenBrowser is true, BROWSER is left alone; manual code#state can be written to stdin.
+        let p2 = try profiles.add(.claude, name: "manual")
+        let fakeManual = box.top + "/fake-claude-manual"
+        let browserOut2 = box.top + "/browser2.txt"
+        box.write(fakeManual, """
+        #!/bin/sh
+        printf '%s' "${BROWSER-}" > '\(browserOut2)'
+        echo 'https://claude.com/cai/oauth/authorize?code=true&state=s2'
+        IFS= read -r code || exit 2
+        [ "$code" = "c2#s2" ] || exit 3
+        """, mode: 0o755)
+        let run2 = CLILoginRun(profile: p2, binary: fakeManual, workingDirectory: box.home, autoOpenBrowser: true, baseEnvironment: ambient)
+        try run2.start()
+        var url2: URL?
+        for _ in 0..<100 where url2 == nil {
+            url2 = run2.authorizationURL
+            if url2 == nil { try await Task.sleep(nanoseconds: 50_000_000) }
+        }
+        #expect(run2.capturedBrowserURL == nil)
+        #expect(url2?.host == "claude.com")
+        try await run2.submitPaste("c2#s2")
+        #expect(run2.wait() == 0)
+        #expect(box.read(browserOut2) == "/usr/bin/open")
+
+        // Cancelling a run also cleans up the browser capture directory.
+        let p3 = try profiles.add(.claude, name: "cancel")
+        let sleepScript = box.top + "/fake-sleep"
+        let capOut3 = box.top + "/browser3.txt"
+        box.write(sleepScript, """
+        #!/bin/sh
+        printf '%s' "${BROWSER-}" > '\(capOut3)'
+        exec sleep 30
+        """, mode: 0o755)
+        let run3 = CLILoginRun(profile: p3, binary: sleepScript, workingDirectory: box.home, autoOpenBrowser: false, baseEnvironment: ambient)
+        try run3.start()
+        for _ in 0..<60 where box.read(capOut3) == nil { try await Task.sleep(nanoseconds: 50_000_000) }
+        let opener3 = try #require(box.read(capOut3))
+        let capDir3 = (opener3 as NSString).deletingLastPathComponent
+        #expect(FS.exists(URL(fileURLWithPath: capDir3)))
+        run3.cancel(grace: 1)
+        #expect(!FS.exists(URL(fileURLWithPath: capDir3)))
+    }
 }

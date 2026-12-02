@@ -53,6 +53,44 @@ import Testing
         #expect(profiles.identity(p) == nil)
     }
 
+    @Test func codexKeyringCredentialsAndModes() throws {
+        let box = CLIBox()
+        let profiles = CLIProfiles(env: box.env)
+        let keychain = MemoryCLIKeychain()
+        let p = try profiles.add(.codex, name: "kr")
+        let jwtFile = fakeJWT(["email": "file@example.com", "https://api.openai.com/auth": ["chatgpt_plan_type": "plus"]])
+        let jwtKey = fakeJWT(["email": "key@example.com", "https://api.openai.com/auth": ["chatgpt_plan_type": "pro"]])
+        let fileAuth = box.json(["auth_mode": "chatgpt", "tokens": ["id_token": jwtFile, "refresh_token": "rf", "account_id": "acct-file"]])
+        let keyAuth = box.json(["auth_mode": "chatgpt", "tokens": ["id_token": jwtKey, "refresh_token": "rk", "account_id": "acct-kr"]])
+        let kcKey = "\(codexKeychainService)/\(codexKeychainAccount(path: p.path))"
+
+        // Unset config falls back to keychain when auth.json is absent.
+        keychain.items[kcKey] = keyAuth
+        #expect(profiles.signIn(p, keychain: keychain).state == .signedIn)
+        #expect(profiles.identity(p, keychain: keychain) == CLIIdentity(email: "key@example.com", organization: nil, plan: "pro", accountKey: "acct-kr"))
+        #expect(profiles.credentialFingerprint(p, keychain: keychain) != nil)
+
+        // Both present: unset defaults to file first; "auto" prefers keyring; "file" ignores keyring; "keyring" ignores file.
+        box.write(p.path + "/auth.json", fileAuth)
+        #expect(profiles.identity(p, keychain: keychain)?.email == "file@example.com")
+        box.write(p.path + "/config.toml", "# comment\ncli_auth_credentials_store = 'auto' # inline\n")
+        #expect(profiles.identity(p, keychain: keychain)?.email == "key@example.com")
+        box.write(p.path + "/config.toml", "cli_auth_credentials_store = \"file\"\n")
+        #expect(profiles.identity(p, keychain: keychain)?.email == "file@example.com")
+        box.write(p.path + "/config.toml", "[features]\ncli_auth_credentials_store = \"file\"\n")
+        // Table-scoped key must not count as top-level cli_auth_credentials_store.
+        #expect(profiles.codexCredentialsStoreMode(p) == nil)
+        box.write(p.path + "/config.toml", "cli_auth_credentials_store = \"keyring\"\n")
+        #expect(profiles.identity(p, keychain: keychain)?.email == "key@example.com")
+        keychain.items[kcKey] = "{bad"
+        #expect(profiles.credentialProblem(p, keychain: keychain)?.contains(codexKeychainService) == true)
+
+        // Canonical path hashing matches symlink and real folder.
+        let link = box.top + "/codex-link"
+        box.symlink(link, to: p.path)
+        #expect(codexKeychainAccount(path: link) == codexKeychainAccount(path: p.path))
+    }
+
     @Test func codexIdentityToleratesJunk() {
         let box = CLIBox()
         let profiles = CLIProfiles(env: box.env)
@@ -124,11 +162,12 @@ import Testing
 @Suite struct CLISignInTests {
     let ms = 1_800_000_000_000.0
 
-    func claudeJSON(access: String = "tok-ACCESS", expires: Double? = nil, refresh: Double? = nil, sub: String? = "max") -> String {
+    func claudeJSON(access: String = "tok-ACCESS", expires: Double? = nil, refresh: Double? = nil, sub: String? = "max", tier: String? = nil) -> String {
         var o: [String: Any] = ["accessToken": access, "refreshToken": "tok-REFRESH"]
         if let expires { o["expiresAt"] = expires }
         if let refresh { o["refreshTokenExpiresAt"] = refresh }
         if let sub { o["subscriptionType"] = sub }
+        if let tier { o["rateLimitTier"] = tier }
         return CLIBox().json(["claudeAiOauth": o])
     }
 
@@ -146,6 +185,19 @@ import Testing
         #expect(s.accessExpiresAt == Date(timeIntervalSince1970: ms / 1000))
         #expect(s.refreshExpiresAt == Date(timeIntervalSince1970: ms / 1000 + 86_400))
         #expect(profiles.claudeSubscription(p, keychain: keychain) == "max")
+        keychain.items[claudeKeychainService(configDir: p.path)] = claudeJSON(sub: "max", tier: "default_claude_max_5x")
+        #expect(profiles.claudeSubscription(p, keychain: keychain) == "max 5x")
+        keychain.items[claudeKeychainService(configDir: p.path)] = claudeJSON(sub: "max", tier: "default_claude_max_20x")
+        #expect(profiles.claudeSubscription(p, keychain: keychain) == "ultra")
+
+        // .claude.json planDisplayName resolves "Ultra" when rateLimitTier is absent, without overriding a newer "pro" Keychain credential.
+        box.write(p.path + "/.claude.json", box.json(["oauthAccount": ["accountUuid": "u1", "emailAddress": "x@example.com", "planDisplayName": "Ultra"]]))
+        keychain.items[claudeKeychainService(configDir: p.path)] = claudeJSON(sub: "max")
+        #expect(profiles.claudeSubscription(p, keychain: keychain) == "ultra")
+        #expect(profiles.identity(p)?.plan == "ultra")
+        keychain.items[claudeKeychainService(configDir: p.path)] = claudeJSON(sub: "pro")
+        #expect(profiles.claudeSubscription(p, keychain: keychain) == "pro")
+        #expect(profiles.identity(p, keychain: keychain)?.plan == "pro")
     }
 
     @Test func claudeDefaultUsesTheBareService() {
@@ -170,6 +222,10 @@ import Testing
         // The keychain wins when both exist.
         keychain.items[claudeKeychainService(configDir: p.path)] = claudeJSON(sub: "max")
         #expect(profiles.claudeSubscription(p, keychain: keychain) == "max")
+        keychain.items[claudeKeychainService(configDir: p.path)] = claudeJSON(sub: "max", tier: "default_claude_max_5x")
+        #expect(profiles.claudeSubscription(p, keychain: keychain) == "max 5x")
+        keychain.items[claudeKeychainService(configDir: p.path)] = claudeJSON(sub: "max", tier: "default_claude_max_20x")
+        #expect(profiles.claudeSubscription(p, keychain: keychain) == "ultra")
     }
 
     @Test func claudeWithoutAnAccessTokenOrWithJunkIsSignedOut() {

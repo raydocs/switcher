@@ -36,6 +36,32 @@ public struct AntigravityQuota: Codable, Equatable, Sendable {
     }
 
     public func bucket(_ pool: QuotaBucket.Pool) -> QuotaBucket? { buckets.first { $0.pool == pool } }
+
+    /// Reconciles windows whose `resetsAt` has already passed: resets idle/saved accounts to `0%`,
+    /// while dropping passed buckets on a running current account until Google is polled again.
+    public func current(now: Date, activeInRunningApp: Bool) -> AntigravityQuota {
+        var out = self
+        out.buckets = buckets.compactMap { b in
+            guard let reset = b.resetsAt, reset <= now else { return b }
+            return activeInRunningApp ? nil : QuotaBucket(pool: b.pool, used: 0, resetsAt: nil)
+        }
+        return out
+    }
+
+    public func asCLIQuota() -> CLIQuota? {
+        guard problem == nil, !buckets.isEmpty else { return nil }
+        let windows = buckets.map { CLIQuotaWindow(label: AgyCLIQuota.windowLabel($0.pool), usedPercent: Double($0.used), resetsAt: $0.resetsAt) }
+        return CLIQuota(windows: windows, source: "google cloud code", observedAt: fetchedAt, plan: plan)
+    }
+
+    public static func fromCLIQuota(_ quota: CLIQuota) -> AntigravityQuota? {
+        let buckets: [QuotaBucket] = quota.windows.compactMap { w in
+            guard let pool = AgyCLIQuota.bucketPool(w.label) else { return nil }
+            return QuotaBucket(pool: pool, used: Int(w.usedPercent.rounded()), resetsAt: w.resetsAt)
+        }
+        guard !buckets.isEmpty else { return nil }
+        return AntigravityQuota(plan: quota.plan, buckets: buckets, fetchedAt: quota.observedAt, problem: nil)
+    }
 }
 
 /// Reads each Antigravity account's quota the way the Antigravity app does (`loadCodeAssist`, then
@@ -54,15 +80,18 @@ public final class AntigravityUsage: @unchecked Sendable {
     static let clientID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
     static let clientSecret = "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"
     static let tokenURL = URL(string: "https://oauth2.googleapis.com/token")!
-    // The daily endpoint can leave Gemini pools out of a successful answer: production first.
-    static let bases = ["https://cloudcode-pa.googleapis.com", "https://daily-cloudcode-pa.googleapis.com"]
-    static let userAgent: String = {
+    // agy 1.5+ and Antigravity Desktop use daily-cloudcode-pa for Gemini quota tracking;
+    // cloudcode-pa stays as fallback when daily is unreachable or omits pools.
+    static let bases = ["https://daily-cloudcode-pa.googleapis.com", "https://cloudcode-pa.googleapis.com"]
+    static let fallbackAgyVersion = "1.5.9"
+    static func cliUserAgent(version: String = fallbackAgyVersion) -> String {
         #if arch(arm64)
-        "antigravity/2.30.0 (aidev_client; os_type=darwin; arch=arm64)"
+        "antigravity/cli/\(version) (aidev_client; os_type=darwin; arch=arm64)"
         #else
-        "antigravity/2.30.0 (aidev_client; os_type=darwin; arch=amd64)"
+        "antigravity/cli/\(version) (aidev_client; os_type=darwin; arch=amd64)"
         #endif
-    }()
+    }
+    static let userAgent = cliUserAgent()
 
     final class NoRedirects: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
@@ -111,12 +140,42 @@ public final class AntigravityUsage: @unchecked Sendable {
     func store(_ id: String, _ quota: AntigravityQuota) {
         lock.lock()
         defer { lock.unlock() }
+        writeCacheEntry(id, quota)
+    }
+
+    private func writeCacheEntry(_ id: String, _ quota: AntigravityQuota) {
         var all = cached()
         all[id] = quota
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .secondsSince1970
         enc.outputFormatting = [.sortedKeys]
         if let data = try? enc.encode(all) { try? FS.atomicWrite(data, to: cacheURL) }
+    }
+
+    /// Latest reset timestamp crossed since its reading (with `CLIRefreshPlan.resetGrace` buffer).
+    public func crossedReset(now: Date) -> Date? {
+        cached().values.compactMap { q in
+            q.buckets.compactMap(\.resetsAt)
+                .filter { q.fetchedAt < $0 && $0.addingTimeInterval(CLIRefreshPlan.resetGrace) <= now }
+                .max()
+        }.max()
+    }
+
+    /// Backfills an Antigravity Desktop cache entry from a fresher `agy` CLI reading when Desktop already tracks accounts.
+    public func syncFromCLI(email: String, quota: CLIQuota) {
+        let id = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard id.contains("@"), let converted = AntigravityQuota.fromCLIQuota(quota) else { return }
+        let cacheExists = FileManager.default.fileExists(atPath: cacheURL.path)
+        let rosterSlots = Roster.load(env).slots(.antigravity)
+        guard cacheExists || rosterSlots.contains(where: { $0.account.lowercased() == id }) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        let existing = cached()
+        let key = existing.keys.first(where: { $0.lowercased() == id })
+            ?? rosterSlots.first(where: { $0.account.lowercased() == id })?.account
+            ?? id
+        if let prev = existing[key], prev.fetchedAt >= converted.fetchedAt { return }
+        writeCacheEntry(key, converted)
     }
 
     // MARK: Reading
@@ -151,13 +210,19 @@ public final class AntigravityUsage: @unchecked Sendable {
         do {
             guard let credential = Credential(keyring: value) else { throw SwitcherError.message(L10n.t("Its saved sign-in can't be read.", "无法读取它保存的登录。")) }
             var token = try await accessToken(id, credential, now: now, forceRenew: false)
-            var result = try? await read(id, token: token)
-            if result == nil {
+            let result: Read
+            do {
+                result = try await read(id, token: token)
+            } catch is Refused {
                 // Refused: renew once and try again.
                 token = try await accessToken(id, credential, now: now, forceRenew: true)
-                result = try await read(id, token: token)
+                do {
+                    result = try await read(id, token: token)
+                } catch is Refused {
+                    throw SwitcherError.message(L10n.t("Google no longer accepts this sign-in. Sign in to it again in Antigravity.", "Google 已不接受这个登录，请在 Antigravity 里重新登录。"))
+                }
             }
-            let quota = AntigravityQuota(plan: result!.plan ?? previous?.plan, buckets: result!.buckets, fetchedAt: now, problem: nil)
+            let quota = AntigravityQuota(plan: result.plan ?? previous?.plan, buckets: result.buckets, fetchedAt: now, problem: nil)
             store(id, quota)
             return quota
         } catch {
@@ -204,7 +269,10 @@ public final class AntigravityUsage: @unchecked Sendable {
     func read(_ id: String, token: String) async throws -> Read {
         var plan: String?
         var project = lock.withLock { projects[id] }
-        if let body = try await post(Self.loadCodeAssistPath, token: token, body: Data(#"{"metadata":{"ideType":"ANTIGRAVITY","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}"#.utf8)) {
+        if let body = try await post(Self.loadCodeAssistPath, token: token, body: Data(#"{"metadata":{"ideType":"ANTIGRAVITY","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}"#.utf8)).data {
+            if let reason = Self.parseIneligibleReason(body) {
+                throw SwitcherError.message(reason)
+            }
             plan = Self.parsePlan(body)
             if let p = Self.parseProject(body) {
                 project = p
@@ -212,7 +280,14 @@ public final class AntigravityUsage: @unchecked Sendable {
             }
         }
         let payload = try JSONSerialization.data(withJSONObject: project.map { ["project": $0] } ?? [:])
-        guard let body = try await post(Self.quotaPath, token: token, body: payload, wantComplete: true) else {
+        let quotaResp = try await post(Self.quotaPath, token: token, body: payload, wantComplete: true)
+        guard let body = quotaResp.data else {
+            if let err = quotaResp.lastError {
+                if let msg = err.message, !msg.isEmpty {
+                    throw SwitcherError.message(msg)
+                }
+                throw SwitcherError.message(L10n.t("The quota service answered \(err.status).", "配额服务返回了 \(err.status)。"))
+            }
             throw SwitcherError.message(L10n.t("Antigravity's quota is unavailable right now.", "暂时读不到 Antigravity 额度。"))
         }
         return Read(plan: plan, buckets: Self.parseBuckets(body))
@@ -223,8 +298,9 @@ public final class AntigravityUsage: @unchecked Sendable {
 
     /// POST to each base in turn; the first good answer (for the quota, the first with every pool).
     /// A 401 means the token was refused.
-    func post(_ path: String, token: String, body: Data, wantComplete: Bool = false) async throws -> Data? {
+    func post(_ path: String, token: String, body: Data, wantComplete: Bool = false) async throws -> (data: Data?, lastError: (status: Int, message: String?)?) {
         var good: Data?
+        var lastError: (status: Int, message: String?)?
         for base in Self.bases {
             var req = URLRequest(url: URL(string: base + path)!, timeoutInterval: 15)
             req.httpMethod = "POST"
@@ -234,17 +310,24 @@ public final class AntigravityUsage: @unchecked Sendable {
             }
             guard let (data, response) = try? await send(req) else { continue }
             if response.statusCode == 401 { throw Refused() }
-            guard (200..<300).contains(response.statusCode) else { continue }
+            guard (200..<300).contains(response.statusCode) else {
+                lastError = (response.statusCode, Self.parseErrorMessage(data))
+                continue
+            }
             if good == nil { good = data }
-            if !wantComplete || Self.parseBuckets(data).filter({ $0.pool != .argonWeekly }).count == 4 { return data }
+            if !wantComplete || Self.parseBuckets(data).filter({ $0.pool != .argonWeekly }).count == 4 { return (data, lastError) }
         }
-        return good
+        return (good, lastError)
     }
 
     // MARK: Parsing
 
     static let bucketPools: [String: QuotaBucket.Pool] = [
-        "gemini-5h": .gemini5h, "gemini-weekly": .geminiWeekly, "3p-5h": .claude5h, "3p-weekly": .claudeWeekly,
+        "gemini-5h": .gemini5h,
+        "gemini-weekly": .geminiWeekly,
+        "gemini-argon-wtu-weekly": .argonWeekly,
+        "3p-5h": .claude5h,
+        "3p-weekly": .claudeWeekly,
     ]
     static let argonGroup = "Gemini 4 Argon"
 
@@ -255,18 +338,22 @@ public final class AntigravityUsage: @unchecked Sendable {
         for g in groups {
             let isArgon = g["displayName"] as? String == argonGroup
             for b in g["buckets"] as? [[String: Any]] ?? [] {
+                guard b["disabled"] as? Bool != true else { continue }
                 guard let fraction = (b["remainingFraction"] as? NSNumber)?.doubleValue, fraction.isFinite else { continue }
                 let pool: QuotaBucket.Pool
-                if isArgon {
-                    guard b["window"] as? String == "weekly", b["disabled"] as? Bool != true else { continue }
+                if let id = b["bucketId"] as? String, let p = bucketPools[id] {
+                    pool = p
+                } else if isArgon, b["window"] as? String == "weekly" {
                     pool = .argonWeekly
                 } else {
-                    guard let id = b["bucketId"] as? String, let p = bucketPools[id] else { continue }
-                    pool = p
+                    continue
                 }
                 if out[pool] != nil { continue }
-                let used = Int(((1 - max(0, min(1, fraction))) * 100).rounded())
-                out[pool] = QuotaBucket(pool: pool, used: used, resetsAt: (b["resetTime"] as? String).flatMap(parseDate))
+                let clamped = max(0, min(1, fraction))
+                let used = Int(((1 - clamped) * 100).rounded())
+                // Suppress placeholder resetTime on unused 100% remaining pools.
+                let reset = clamped >= 1 ? nil : (b["resetTime"] as? String).flatMap(parseDate)
+                out[pool] = QuotaBucket(pool: pool, used: used, resetsAt: reset)
             }
         }
         return QuotaBucket.Pool.allCases.compactMap { out[$0] }
@@ -278,21 +365,94 @@ public final class AntigravityUsage: @unchecked Sendable {
         return f.date(from: s) ?? ISO8601DateFormatter().date(from: s)
     }
 
-    static func parseProject(_ data: Data) -> String? {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let p = obj["cloudaicompanionProject"] as? String, !p.isEmpty else { return nil }
-        return p
+    private static func trimmed(_ value: Any?) -> String? {
+        guard let s = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+        return s
     }
 
-    static let paidTiers = ["g1-pro-tier": "Google AI Pro", "g1-ultra-tier": "Google AI Ultra", "g1-ultra-lite-tier": "Google AI Ultra Lite"]
+    static func parseProject(_ data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let p = trimmed(obj["cloudaicompanionProject"]) { return p }
+        if let map = obj["cloudaicompanionProject"] as? [String: Any] {
+            return trimmed(map["id"]) ?? trimmed(map["projectId"])
+        }
+        return nil
+    }
+
+    static let paidTiers = [
+        "g1-pro-tier": "Google AI Pro",
+        "g1-ultra-tier": "Google AI Ultra 20x",
+        "g1-ultra-lite-tier": "Google AI Ultra 5x",
+        "free-tier": "Free",
+    ]
+
+    static func withUltraVariant(_ name: String, tierID: String?) -> String {
+        let variant: String
+        switch tierID {
+        case "g1-ultra-lite-tier": variant = "5x"
+        case "g1-ultra-tier": variant = "20x"
+        default: return name
+        }
+        let lower = name.lowercased()
+        if !lower.contains("ultra") || lower.contains("5x") || lower.contains("20x") {
+            return name
+        }
+        return "\(name) \(variant)"
+    }
 
     static func parsePlan(_ data: Data) -> String? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         let paid = obj["paidTier"] as? [String: Any], current = obj["currentTier"] as? [String: Any]
-        if let id = paid?["id"] as? String, let plan = paidTiers[id] { return plan }
-        guard let raw = ((paid?["name"] ?? current?["name"]) as? String)?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return nil }
-        for tier in ["Ultra Lite", "Ultra", "Pro"] where raw.lowercased().contains(tier.lowercased()) { return "Google AI \(tier)" }
-        return raw
+        let paidID = trimmed(paid?["id"])
+        if let paidName = trimmed(paid?["name"]) {
+            return withUltraVariant(paidName, tierID: paidID)
+        }
+        if let paidID, let plan = paidTiers[paidID] {
+            return plan
+        }
+        let curID = trimmed(current?["id"])
+        if curID == "free-tier" { return "Free" }
+        if curID == "standard-tier" { return "Paid" }
+        if let curName = trimmed(current?["name"]) {
+            let lower = curName.lowercased()
+            if lower.contains("ultra lite") { return "Google AI Ultra 5x" }
+            if lower.contains("ultra") { return withUltraVariant("Google AI Ultra", tierID: curID) }
+            if lower.contains("pro") { return "Google AI Pro" }
+            return withUltraVariant(curName, tierID: curID)
+        }
+        if let curID, let plan = paidTiers[curID] {
+            return plan
+        }
+        return nil
+    }
+
+    /// Region-lock, age-restriction or license ineligibility reported by `loadCodeAssist`.
+    static func parseIneligibleReason(_ data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let ineligible = obj["ineligibleTiers"] as? [[String: Any]], !ineligible.isEmpty else { return nil }
+        let current = obj["currentTier"] as? [String: Any]
+        let paid = obj["paidTier"] as? [String: Any]
+        let allowed = obj["allowedTiers"] as? [[String: Any]] ?? []
+        let gcpManaged = obj["gcpManaged"] as? Bool == true
+        let hasFreeTier = trimmed(current?["id"]) == "free-tier"
+            || allowed.contains { trimmed($0["id"]) == "free-tier" }
+        if !gcpManaged && !hasFreeTier {
+            if let reason = ineligible.lazy
+                .filter({ trimmed($0["tierId"]) == "free-tier" })
+                .compactMap({ trimmed($0["reasonMessage"]) })
+                .first {
+                return reason
+            }
+        }
+        if current != nil || paid != nil { return nil }
+        return ineligible.lazy.compactMap { trimmed($0["reasonMessage"]) }.first
+    }
+
+    static func parseErrorMessage(_ data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let err = obj["error"] as? [String: Any],
+              let msg = trimmed(err["message"]) else { return nil }
+        return String(msg.prefix(200))
     }
 
     static func formEncode(_ s: String) -> String {

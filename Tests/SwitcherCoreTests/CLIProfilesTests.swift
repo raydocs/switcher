@@ -77,6 +77,13 @@ import Testing
         #expect(url?.absoluteString.hasSuffix("state=y") == true)
         #expect(CLILoginRun.authorizationURL(in: "Please wait…") == nil)
         #expect(CLILoginRun.authorizationURL(in: "see https://evil.example/https://accounts.google.com/x") == nil)
+
+        // Claude Code & Codex authorize URLs (ignoring docs links and stripping CSI escapes).
+        let claudeOut = "Docs: https://docs.claude.com/en/docs/claude-code\nOpen: \u{1B}[?25l\u{1B}[36mhttps://claude.ai/oauth/authorize?code=true&state=c1\u{1B}[0m\n"
+        #expect(CLILoginRun.authorizationURL(in: claudeOut)?.absoluteString == "https://claude.ai/oauth/authorize?code=true&state=c1")
+        #expect(CLILoginRun.authorizationURL(in: "<https://platform.claude.com/oauth/authorize?client_id=c>")?.host == "platform.claude.com")
+        #expect(CLILoginRun.authorizationURL(in: "https://auth.openai.com/oauth/authorize?response_type=code&state=o1")?.host == "auth.openai.com")
+        #expect(CLILoginRun.authorizationURL(in: "https://docs.claude.com/oauth/authorize") == nil)
     }
 
     @Test func pastedAuthorizationCodeIsNormalized() {

@@ -233,6 +233,7 @@ struct GeneralSettings: View {
     private let staged: SettingsPage.Staged
     @State private var openAtLogin: Bool
     @AppStorage(MenuBarLabel.settingKey) private var menuBarMeter = true
+    @AppStorage("cliAutoOpenBrowser") private var cliAutoOpenBrowser = false
     @Environment(\.staticRender) private var staticRender
 
     init(model: AppModel, staged: SettingsPage.Staged = .init()) {
@@ -262,6 +263,13 @@ struct GeneralSettings: View {
                                 "图标换成上下两根小条：最接近上限的终端账号的 5 小时和每周用量。")
                 ) {
                     SwitchControl(isOn: $menuBarMeter, label: L.t("Usage in the menu bar", "在菜单栏显示用量"))
+                }
+                SettingRow(
+                    title: L.t("Auto-open browser for terminal sign-in", "终端账号登录时自动打开浏览器"),
+                    detail: L.t("When off, Switcher copies the sign-in link so you can paste it into any browser or profile.",
+                                "关闭时只复制登录链接，方便粘贴到任意浏览器或分身里完成授权。")
+                ) {
+                    SwitchControl(isOn: $cliAutoOpenBrowser, label: L.t("Auto-open browser for terminal sign-in", "终端账号登录时自动打开浏览器"))
                 }
             }
             SettingsCard {

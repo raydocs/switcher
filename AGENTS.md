@@ -33,6 +33,6 @@ Antigravity, and shows each Antigravity account's quota. SwiftPM, Swift 6 toolch
   the variable unset. Verified on claude 2.1.323 with a fake `security`.
 - Named `agy` profiles (`~/.agy-profiles/<name>`) keep their OAuth token in `<profile>/antigravity-cli/antigravity-oauth-token` by refreshing `<profile>/antigravity-cli/cache/antigravity-keyring-unavailable`, leaving the login keychain's `gemini`/`antigravity` item untouched.
 - Never touch shims, rc files or the pointer on the real HOME from a test, or without the owner's go.
-- `renewLogin` (a real `claude -p` run) only on an explicit request (`--renew`), never on its own.
+- `renewLogin` (a real `claude -p /usage` run, no model call or 5h window started) uses a 45s timeout and 10-min success cooldown; the menu bar app auto-runs it when an access token expires while its refresh token is valid (`canAutoRenew`), while CLI `usage` runs it only on `--renew` (`force: true`). Never run from tests.
 - CLI tests use `CLIEnv(home: tmp, fallbackSearchDirs: [])` and `MemoryCLIKeychain`.
 - Check: `swift test`. App: `scripts/bundle.sh && open dist/Switcher.app`.

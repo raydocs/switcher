@@ -46,9 +46,11 @@ switcher cli: Claude Code, Codex and Antigravity CLI accounts, chosen per new te
 
   switcher cli [list] [--json]         every profile, who it is signed in as, and which is active
   switcher cli use <cli> [<who>]       new claude/codex/agy processes use this account (or the next)
-  switcher cli add [<cli>] [<name>]    add an account: sign in in the browser, then offer to switch
-                                       (--no-login: only the folder; --use: switch without asking)
-  switcher cli login <cli> [<who>]     sign an account in again (default: the active one)
+  switcher cli add [<cli>] [<name>]    add an account: print & copy sign-in link, then offer to switch
+                                       (--no-login: only the folder; --use: switch without asking;
+                                        --open-browser: open the default browser automatically)
+  switcher cli login <cli> [<who>]     sign an account in again (default: the active one;
+                                        --open-browser: open the default browser automatically)
   switcher cli remove <cli> <who> [--yes]
                                        sign an account out and move its folder to the Trash
   switcher cli link [<cli>]            link shared settings into every profile
@@ -90,15 +92,36 @@ func ask(_ prompt: String) -> String? {
     return readLine()?.trimmingCharacters(in: .whitespaces)
 }
 
+private final class CLIStopFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    func stop() { lock.withLock { stopped = true } }
+    var isStopped: Bool { lock.withLock { stopped } }
+}
+
+private func copyToPasteboard(_ text: String) -> Bool {
+    guard ProcessInfo.processInfo.environment["SWITCHER_NO_KEYCHAIN"] != "1" else { return false }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/pbcopy")
+    let input = Pipe()
+    p.standardInput = input
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return false }
+    input.fileHandleForWriting.write(Data(text.utf8))
+    try? input.fileHandleForWriting.close()
+    p.waitUntilExit()
+    return p.terminationStatus == 0
+}
+
 /// Run the CLI's own sign-in inside `profile`'s folder, in this terminal, then say who it is
 /// signed in as and (for a new account) offer to point new sessions at it.
 func signIn(_ profile: CLIProfile, env: CLIEnv, profiles: CLIProfiles, keychain: CLIKeychain,
-            createdNow: Bool, offerToUse: Bool, useWithoutAsking: Bool) -> Never {
+            createdNow: Bool, offerToUse: Bool, useWithoutAsking: Bool, openBrowser: Bool = false) -> Never {
     let kind = profile.kind
     guard let real = resolveRealBinary(kind, env: env) else {
         fail("no real \(kind.command) found on PATH; sign in later with:\n  \(kind.loginCommand(profile))")
     }
-    print("Signing in a \(kind.displayName) account: finish in the browser that opens (Ctrl-C cancels)…\n")
     let beforeFP = profiles.credentialFingerprint(profile, keychain: keychain)
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: real)
@@ -107,6 +130,9 @@ func signIn(_ profile: CLIProfile, env: CLIEnv, profiles: CLIProfiles, keychain:
     var environment = env.augmentedEnvironment()
     environment["HOME"] = env.home
     for (v, value) in CLICommands.envEdits(profile) { environment[v] = value }
+    if kind == .claude {
+        CLIBrowserCapture.cleanClaudeAmbientEnv(&environment)
+    }
     var agyStage: String?
     if kind == .agy {
         environment.removeValue(forKey: CLIKind.agy.envVar)
@@ -122,17 +148,56 @@ func signIn(_ profile: CLIProfile, env: CLIEnv, profiles: CLIProfiles, keychain:
             }
         }
     }
+    var browserCapture: CLIBrowserCapture.Session?
+    if !openBrowser, (kind == .claude || kind == .codex), environment["BROWSER"] == nil {
+        browserCapture = try? CLIBrowserCapture.prepare()
+        if let capture = browserCapture {
+            environment["BROWSER"] = capture.openerScript
+            environment[CLIBrowserCapture.openedURLEnv] = capture.openedURLFile
+        }
+    }
+    if openBrowser || kind == .agy || browserCapture == nil {
+        print("Signing in a \(kind.displayName) account: finish in the browser that opens (Ctrl-C cancels)…\n")
+    } else {
+        print("Signing in a \(kind.displayName) account (default browser will not auto-open; Ctrl-C cancels)…\n")
+    }
+    fflush(stdout)
     proc.environment = environment
     // Ctrl-C belongs to the sign-in while it runs.
     signal(SIGINT, SIG_IGN)
     defer { signal(SIGINT, SIG_DFL) }
+
+    let stopWatch = CLIStopFlag()
+    let watchDone = DispatchGroup()
+    if let capture = browserCapture {
+        watchDone.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { watchDone.leave() }
+            while !stopWatch.isStopped {
+                if let url = CLIBrowserCapture.readCapturedURL(at: capture.openedURLFile) {
+                    let copied = copyToPasteboard(url.absoluteString)
+                    print("\nSign-in link (\(copied ? "copied to clipboard — " : "")paste into any browser):\n  \(url.absoluteString)\n")
+                    fflush(stdout)
+                    return
+                }
+                usleep(50_000)
+            }
+        }
+    }
+
     do {
         try proc.run()
     } catch {
+        stopWatch.stop()
+        watchDone.wait()
+        browserCapture?.cleanup()
         if let stage = agyStage { try? CLILoginRun.finalizeAgyLoginStaging(loginHome: stage, for: profile, succeeded: false) }
         fail("cannot run \(real): \(error.localizedDescription)")
     }
     proc.waitUntilExit()
+    stopWatch.stop()
+    watchDone.wait()
+    browserCapture?.cleanup()
     var promotionError: String?
     if let stage = agyStage {
         do {
@@ -176,7 +241,7 @@ func signIn(_ profile: CLIProfile, env: CLIEnv, profiles: CLIProfiles, keychain:
     if use {
         do {
             if kind == .agy, !profile.isDefault { try profiles.prepareAgyProfile(profile) }
-            try profiles.setActive(profile)
+            try profiles.activate(profile, keychain: keychain)
         } catch { fail(error.localizedDescription) }
         print("New \(kind.command) sessions now use \(label.isEmpty ? profile.name : who?.email ?? profile.name). Back: `switcher cli use \(kind.command) default`.")
     } else {
@@ -220,7 +285,7 @@ func runCLI(_ args: [String]) -> Never {
                 target = next
             }
             if kind == .agy, !target.isDefault { try profiles.prepareAgyProfile(target) }
-            try profiles.setActive(target)
+            try profiles.activate(target, keychain: keychain)
             let email = profiles.identity(target, keychain: keychain)?.email
             print("New \(kind.command) processes now use \(target.name) (\(email ?? "no sign-in yet")). Sessions already running keep their account.")
             if !CLIShim.isShim(env.shim(kind)) {
@@ -258,7 +323,7 @@ func runCLI(_ args: [String]) -> Never {
                     fail("\(existing.name) is already signed in\(email.map { " as \($0)" } ?? ""); `switcher cli add \(kind.command)` adds another")
                 }
                 guard tty, !flags.contains("--no-login") else { print("Sign it in with:\n  \(kind.loginCommand(existing))"); exit(0) }
-                signIn(existing, env: env, profiles: profiles, keychain: keychain, createdNow: false, offerToUse: true, useWithoutAsking: flags.contains("--use"))
+                signIn(existing, env: env, profiles: profiles, keychain: keychain, createdNow: false, offerToUse: true, useWithoutAsking: flags.contains("--use"), openBrowser: flags.contains("--open-browser"))
             }
             let p = try profiles.add(kind, name: name)
             guard tty, !flags.contains("--no-login") else {
@@ -266,14 +331,14 @@ func runCLI(_ args: [String]) -> Never {
                 print("Sign it in with:\n  \(kind.loginCommand(p))")
                 exit(0)
             }
-            signIn(p, env: env, profiles: profiles, keychain: keychain, createdNow: true, offerToUse: true, useWithoutAsking: flags.contains("--use"))
+            signIn(p, env: env, profiles: profiles, keychain: keychain, createdNow: true, offerToUse: true, useWithoutAsking: flags.contains("--use"), openBrowser: flags.contains("--open-browser"))
         case "login":
             let flags = Set(args.filter { $0.hasPrefix("--") })
             let rest = args.filter { !$0.hasPrefix("--") }
             let kind = cli(rest.first)
             let p = rest.count > 1 ? try CLICommands.profile(profiles, kind, rest[1], keychain: keychain) : profiles.active(kind)
             let createdNow = flags.contains("--rollback-if-unsigned")
-            signIn(p, env: env, profiles: profiles, keychain: keychain, createdNow: createdNow, offerToUse: createdNow || flags.contains("--use"), useWithoutAsking: flags.contains("--use"))
+            signIn(p, env: env, profiles: profiles, keychain: keychain, createdNow: createdNow, offerToUse: createdNow || flags.contains("--use"), useWithoutAsking: flags.contains("--use"), openBrowser: flags.contains("--open-browser"))
         case "remove", "rm":
             let kind = cli(args.first)
             let rest = args.dropFirst().filter { !$0.hasPrefix("--") }
@@ -375,6 +440,23 @@ func runCLI(_ args: [String]) -> Never {
     exit(0)
 }
 
+func formatResets(_ quota: CLIQuota, kind: CLIKind, now: Date, fmt: DateFormatter) -> String? {
+    let r = CLIUsage.activeResets(quota, now: now)
+    let suffix = switch kind {
+    case .claude: " — run /limit-reset in claude"
+    case .codex: " — redeem in ChatGPT / Codex"
+    case .agy: ""
+    }
+    if !r.passes.isEmpty {
+        let parts = r.passes.map { p in
+            let exp = p.expiresAt.map { " (until " + fmt.string(from: $0) + ")" } ?? ""
+            return p.kind == .credit ? "\(p.count) available\(exp)" : "\(p.count) \(p.kind.rawValue)\(exp)"
+        }
+        return "resets: \(parts.joined(separator: ", "))\(suffix)"
+    }
+    return r.hasUnattributedReset ? "resets: unused limit reset available\(suffix)" : nil
+}
+
 /// `switcher cli usage`: every profile's quota, from the statusline file, Claude's usage endpoint,
 /// `codex app-server` or Google Cloud Code. `--renew` asks Claude Code to renew an expired token.
 func runCLIUsage(_ args: [String]) async -> Never {
@@ -439,9 +521,9 @@ func runCLIUsage(_ args: [String]) async -> Never {
             func read() async throws -> CLIQuota {
                 switch kind {
                 case .claude:
-                    try await ClaudeCodeQuota.read(profile: p, profiles: profiles, keychain: keychain, http: URLSessionHTTPGetter())
+                    try await ClaudeCodeQuota.read(profile: p, profiles: profiles, keychain: keychain, http: URLSessionHTTPGetter(), preferEndpoint: true)
                 case .codex:
-                    try await CodexQuota.read(profile: p, codexBinary: real!, environment: augmentedEnv)
+                    try await CodexQuota.read(profile: p, codexBinary: real!, profiles: profiles, keychain: keychain, http: URLSessionHTTPGetter(), environment: augmentedEnv)
                 case .agy:
                     try await AgyCLIQuota.read(profile: p, profiles: profiles, keychain: keychain)
                 }
@@ -452,24 +534,33 @@ func runCLIUsage(_ args: [String]) async -> Never {
                     q = try await read()
                 } catch CLIQuotaError.signInExpired where renew && kind == .claude {
                     guard let claudeBin = real else { throw CLIQuotaError.unavailable("claude not found on PATH for --renew") }
-                    guard ClaudeCodeQuota.renewLogin(profile: p, claudeBinary: claudeBin, stateDir: env.config + "/renew", environment: augmentedEnv) else {
-                        throw CLIQuotaError.signInExpired
+                    if case .failure(let renewErr) = ClaudeCodeQuota.renewLoginResult(
+                        profile: p, claudeBinary: claudeBin, stateDir: env.config + "/renew", force: true, environment: augmentedEnv
+                    ) {
+                        throw renewErr
                     }
                     q = try await read()
                 }
                 let updatedKey = profiles.identity(p, keychain: keychain)?.accountKey ?? accountKey
                 let updatedFP = profiles.credentialFingerprint(p, keychain: keychain)
                 try? cache.store(q, for: p, accountKey: updatedKey, credentialFingerprint: updatedFP)
+                if kind == .agy, let email = updatedKey, email.contains("@") {
+                    AntigravityUsage(env: Env(home: URL(fileURLWithPath: env.home))).syncFromCLI(email: email, quota: q)
+                }
                 say(head + "  [\(q.source)]")
                 for w in q.windows {
                     say("    \(w.label): \(Int(w.usedPercent.rounded()))% used\(w.resetsAt.map { ", resets " + fmt.string(from: $0) } ?? "")")
+                }
+                if let resetLine = formatResets(q, kind: kind, now: Date(), fmt: fmt) {
+                    say("    " + resetLine)
                 }
             } catch {
                 errors[p.id] = error.localizedDescription
                 say(head + "  ! \(error.localizedDescription)\(error as? CLIQuotaError == .signInExpired && kind == .claude ? " (try --renew)" : "")")
                 if let old = cache.quota(for: p, accountKey: profiles.identity(p, keychain: keychain)?.accountKey,
                                          credentialFingerprint: profiles.credentialFingerprint(p, keychain: keychain)) {
-                    say("    last read \(ago(old.observedAt)): " + old.windows.map { "\($0.label) \(Int($0.usedPercent.rounded()))%" }.joined(separator: ", "))
+                    let resetSuffix = formatResets(old, kind: kind, now: Date(), fmt: fmt).map { "; \($0)" } ?? ""
+                    say("    last read \(ago(old.observedAt)): " + old.windows.map { "\($0.label) \(Int($0.usedPercent.rounded()))%" }.joined(separator: ", ") + resetSuffix)
                 }
             }
         }

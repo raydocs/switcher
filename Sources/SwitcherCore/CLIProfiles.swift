@@ -203,6 +203,19 @@ public func claudeKeychainService(configDir: String?) -> String {
     return "Claude Code-credentials-" + SHA256.hex(Data(configDir.utf8)).prefix(8)
 }
 
+public let codexKeychainService = "Codex Auth"
+
+/// Codex's keychain account for a `CODEX_HOME` folder (`codex-rs` `compute_store_key`):
+/// `cli|` plus the first 16 hex digits of SHA-256 of the canonical folder path (or `path` if absent).
+public func codexKeychainAccount(path: String) -> String {
+    var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+    let canonical = buf.withUnsafeMutableBufferPointer { ptr -> String in
+        guard let base = ptr.baseAddress, realpath(path, base) != nil else { return path }
+        return String(cString: base)
+    }
+    return "cli|" + SHA256.hex(Data(canonical.utf8)).prefix(16)
+}
+
 public func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
 // MARK: - Registry and pointer
