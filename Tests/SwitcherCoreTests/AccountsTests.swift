@@ -34,6 +34,83 @@ let ORG_TEAM = "00000000-0000-4000-8000-00000000000b"
         // Antigravity's list is separate.
         #expect(r.slots(.antigravity).isEmpty)
     }
+
+    @Test func reorderMovesAtomicallyAndPreservesGaps() throws {
+        var r = Roster()
+        r.join(.claude, account: "a", email: "a@x.com") // 1
+        r.join(.claude, account: "b", email: "b@x.com") // 2
+        r.join(.claude, account: "c", email: "c@x.com") // 3
+        r.join(.claude, account: "d", email: "d@x.com") // 4
+        r.remove(.claude, "b") // numbers are now [1, 3, 4]
+        #expect(r.slots(.claude).map(\.number) == [1, 3, 4])
+
+        try r.reorder(.claude, "d", toIndex: 0)
+        #expect(r.slots(.claude).map(\.account) == ["d", "a", "c"])
+        #expect(r.slots(.claude).map(\.number) == [1, 3, 4])
+
+        try r.reorder(.claude, "d", toIndex: 2)
+        #expect(r.slots(.claude).map(\.account) == ["a", "c", "d"])
+        #expect(r.slots(.claude).map(\.number) == [1, 3, 4])
+
+        // Moving to same index is a no-op; out-of-range or unknown throws.
+        try r.reorder(.claude, "c", toIndex: 1)
+        #expect(r.slots(.claude).map(\.account) == ["a", "c", "d"])
+        #expect(throws: (any Error).self) { try r.reorder(.claude, "a", toIndex: -1) }
+        #expect(throws: (any Error).self) { try r.reorder(.claude, "a", toIndex: 3) }
+        #expect(throws: (any Error).self) { try r.reorder(.claude, "missing", toIndex: 0) }
+    }
+}
+
+@Suite struct PrivacyTests {
+    @Test func masksEmailsAndLeavesNonEmailsAlone() {
+        #expect(Privacy.maskEmail("ada@lovelace.dev") == "a•••@l•••.dev")
+        #expect(Privacy.maskEmail("x@sub.example.co.uk") == "x•••@s•••.uk")
+        #expect(Privacy.maskEmail("a@localhost") == "a•••@l•••")
+        #expect(Privacy.maskEmail("work") == "work")
+        #expect(Privacy.maskEmail("@example.com") == "@example.com")
+        #expect(Privacy.maskEmail("ada@") == "ada@")
+        #expect(Privacy.displayEmail("ada@lovelace.dev", masked: false) == "ada@lovelace.dev")
+        #expect(Privacy.displayEmail("ada@lovelace.dev", masked: true) == "a•••@l•••.dev")
+        #expect(Privacy.displayEmail(nil, masked: true) == nil)
+    }
+
+    @Test func redactsHomePathAndEmailsInDiagnostics() {
+        let raw = "/Users/ada/.zshrc: line for ada@lovelace.dev and backup grace@hopper.work under /Users/ada/.claude"
+        let redacted = Privacy.redactDiagnostic(raw, home: "/Users/ada/")
+        #expect(redacted == "~/.zshrc: line for a•••@l•••.dev and backup g•••@h•••.work under ~/.claude")
+        #expect(!redacted.contains("/Users/ada"))
+        #expect(!redacted.contains("lovelace"))
+    }
+}
+
+@Suite struct QuotaDisplayModeTests {
+    @Test func convertsUsedAndRemainingSymmetrically() {
+        #expect(QuotaDisplayMode.used.shownPercent(used: 42) == 42)
+        #expect(QuotaDisplayMode.remaining.shownPercent(used: 42) == 58)
+        #expect(QuotaDisplayMode.remaining.shownPercent(used: 0) == 100)
+        #expect(QuotaDisplayMode.remaining.shownPercent(used: 100) == 0)
+        #expect(QuotaDisplayMode.used.shownPercent(used: 130) == 100)
+        #expect(QuotaDisplayMode.remaining.shownPercent(used: -5) == 100)
+
+        #expect(QuotaDisplayMode.used.barFraction(used: 25) == 0.25)
+        #expect(QuotaDisplayMode.remaining.barFraction(used: 25) == 0.75)
+
+        #expect(QuotaDisplayMode.used.pacePosition(usedPace: 40) == 40)
+        #expect(QuotaDisplayMode.remaining.pacePosition(usedPace: 40) == 60)
+        #expect(QuotaDisplayMode.remaining.pacePosition(usedPace: nil) == nil)
+    }
+}
+
+@Suite(.serialized) struct LocalizationTests {
+    @Test func overrideSwitchesDynamicLocalization() {
+        defer { L10n.override = nil }
+        L10n.override = .en
+        #expect(!L10n.zh)
+        #expect(L10n.t("Hello", "你好") == "Hello")
+        L10n.override = .zhHans
+        #expect(L10n.zh)
+        #expect(L10n.t("Hello", "你好") == "你好")
+    }
 }
 
 @Suite struct UsageTests {

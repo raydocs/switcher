@@ -19,6 +19,8 @@ enum Snapshot {
     }
 
     static func run(into dir: String) -> Int32 {
+        // Ignore any saved UserDefaults language so `-AppleLanguages` always drives snapshot language.
+        L10n.override = (Locale.preferredLanguages.first?.hasPrefix("zh") ?? false) ? .zhHans : .en
         let out = URL(fileURLWithPath: dir, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
@@ -39,6 +41,13 @@ enum Snapshot {
                 if let tab = fixture.settings, ProcessInfo.processInfo.environment["SWITCHER_SNAPSHOT_NATIVE"] != nil {
                     let url = out.appendingPathComponent("\(fixture.name)-native-\(lang).png")
                     try renderInWindow(SettingsPage(model: fixture.model, tab: tab, staged: fixture.page), to: url)
+                    if fixture.name == "21-settings-accounts" {
+                        for review in [false, true] {
+                            let name = review ? "cleanup-review" : "cleanup"
+                            try renderInWindow(ProfileCleanup(model: fixture.model, previewReview: review).background(Color(nsColor: .windowBackgroundColor)),
+                                               to: out.appendingPathComponent("\(name)-native-\(lang).png"))
+                        }
+                    }
                     print(url.path)
                 }
             }
@@ -109,7 +118,12 @@ enum Snapshot {
         let view = HStack(spacing: 14) {
             Image(systemName: "person.2.circle").font(.system(size: 14))
             ForEach(levels.indices, id: \.self) { i in
-                Image(nsImage: MeterIcon.image(five: levels[i].0, week: levels[i].1)).renderingMode(.template)
+                let tight = max(levels[i].0 ?? 0, levels[i].1 ?? 0) >= 90
+                Image(nsImage: MeterIcon.image(five: levels[i].0, week: levels[i].1, tight: tight)).renderingMode(.template)
+            }
+            HStack(spacing: 4) {
+                Image(nsImage: MeterIcon.image(five: 88, week: 61)).renderingMode(.template)
+                Text("88%").font(.system(size: 11, weight: .medium)).monospacedDigit()
             }
             Image(systemName: "wifi").font(.system(size: 13))
             Text("Fri 9:41").font(.system(size: 13, weight: .medium))
@@ -174,7 +188,7 @@ enum Snapshot {
         ]
         let antigravityRows = [
             s.antigravity(1, "ada@lovelace.dev", current: true, quota: s.quota(
-                plan: "Google AI Ultra Lite", gemini: (34, 12), claude: (78, 41), argon: 6, resetHours: 2.4, minutesAgo: 3)),
+                plan: "Google AI Ultra 5x", gemini: (34, 12), claude: (78, 41), argon: 6, resetHours: 2.4, minutesAgo: 3)),
             s.antigravity(2, "studio@lovelace.dev", alias: "studio", quota: s.quota(
                 plan: "Google AI Pro", gemini: (96, 58), claude: (100, 72), argon: 0, resetHours: 0.7, minutesAgo: 12,
                 problem: "The quota service answered 503 (try again later).")),
@@ -192,29 +206,66 @@ enum Snapshot {
         var foundRunning = found
         foundRunning.running = true
 
-        func model(_ boards: [AppBoard], ccSame: CCSameImport.Found? = nil, job: SwitchJob? = nil, banner: Banner? = nil,
-                   selected: ProviderID = .claude, cli: [CLIBoard] = [], cliJustInstalled: Bool = false) -> AppModel {
-            let m = AppModel(preview: boards, ccSame: ccSame, job: job, banner: banner, cli: cli, cliJustInstalled: cliJustInstalled)
-            m.selected = selected
-            return m
+        func model(_ boards: [AppBoard], sandboxes: [AntigravitySandbox] = [], ccSame: CCSameImport.Found? = nil, job: SwitchJob? = nil, banner: Banner? = nil,
+                   selected: MenuTab = .claude, cli: [CLIBoard] = [], cliJustInstalled: Bool = false, hideEmails: Bool = false,
+                   quotaMode: QuotaDisplayMode = .used, menuBarStyle: MenuBarStyle = .bars,
+                   menuBarSource: MenuBarSource = .auto, globalHotkey: GlobalHotkeyPreset = .off,
+                   updateResult: UpdateCheckResult? = nil, terminalStatus: TerminalSetupStatus? = nil,
+                   doctorFindings: [DoctorFinding] = []) -> AppModel {
+            AppModel(preview: boards, sandboxes: sandboxes, ccSame: ccSame, job: job, banner: banner, cli: cli,
+                     cliJustInstalled: cliJustInstalled, hideEmails: hideEmails, selectedTab: selected,
+                     quotaDisplayMode: quotaMode, menuBarStyle: menuBarStyle, menuBarSource: menuBarSource,
+                     globalHotkey: globalHotkey, updateResult: updateResult,
+                     terminalStatus: terminalStatus, doctorFindings: doctorFindings)
         }
 
+        let sampleSandboxes: [AntigravitySandbox] = [
+            AntigravitySandbox(
+                name: "acc2",
+                alias: "Work 2",
+                linkPolicy: .minimal,
+                path: URL(fileURLWithPath: "/Users/ada/.antigravity-sandboxes/acc2", isDirectory: true),
+                homePath: URL(fileURLWithPath: "/Users/ada/.antigravity-sandboxes/acc2/home", isDirectory: true),
+                dataPath: URL(fileURLWithPath: "/Users/ada/.antigravity-sandboxes/acc2/data", isDirectory: true),
+                email: "ada.work2@gmail.com",
+                signedIn: true,
+                running: true,
+                pid: 48210,
+                quota: s.quota(plan: "Google AI Pro", gemini: (18, 32), claude: (12, 24), argon: 0, resetHours: 4.2, minutesAgo: 3)
+            ),
+            AntigravitySandbox(
+                name: "acc3",
+                alias: nil,
+                linkPolicy: .minimal,
+                path: URL(fileURLWithPath: "/Users/ada/.antigravity-sandboxes/acc3", isDirectory: true),
+                homePath: URL(fileURLWithPath: "/Users/ada/.antigravity-sandboxes/acc3/home", isDirectory: true),
+                dataPath: URL(fileURLWithPath: "/Users/ada/.antigravity-sandboxes/acc3/data", isDirectory: true),
+                email: nil,
+                signedIn: false,
+                running: false,
+                pid: nil,
+                quota: nil
+            ),
+        ]
+
         // The terminal accounts: two of each CLI, one sign-in about to run out, one not signed in.
-        let short = Array(claudeRows.prefix(2))
         func cli(installed: Bool = true, renew: Bool = false) -> [CLIBoard] {
             [
                 CLIBoard(kind: .claude, shimInstalled: installed, commandFound: true, rows: [
                     s.cli(.claude, 1, "default", "ada@lovelace.dev", plan: "max", active: true, goodDays: 24,
                           usage: (42, 18, 2.4, 3), error: renew ? .signInExpired : nil),
-                    s.cli(.claude, 2, "work", "ada@orbital.dev", plan: "pro", goodDays: 2.6, usage: (91, 64, 0.7, 48)),
+                    s.cli(.claude, 2, "work", "ada@orbital.dev", alias: "team", plan: "pro", goodDays: 2.6, usage: (91, 64, 0.7, 48)),
                 ]),
                 CLIBoard(kind: .codex, shimInstalled: installed, commandFound: true, rows: [
                     s.cli(.codex, 1, "default", "ada@lovelace.dev", plan: "plus", active: true, usage: (12, 37, 3.1, 1)),
                     s.cli(.codex, 2, "side", nil, signedIn: false, usage: nil),
                 ]),
+                CLIBoard(kind: .agy, shimInstalled: installed, commandFound: true, rows: [
+                    s.cli(.agy, 1, "default", "ada@lovelace.dev", plan: "Google AI Pro", active: true, usage: (34, 12, 2.4, 3)),
+                    s.cli(.agy, 2, "studio", "studio@lovelace.dev", plan: "Google AI Ultra 5x", usage: (8, 22, 4.0, 9)),
+                ]),
             ]
         }
-        let both = MenuView.Staged(cli: .init(expanded: [.claude, .codex]))
         // The active accounts nearly out: the one with the most room is marked; a model's own limit warns.
         let tight = [
             CLIBoard(kind: .claude, shimInstalled: true, commandFound: true, rows: CLIBoard.markingBest([
@@ -229,10 +280,26 @@ enum Snapshot {
                 s.cli(.codex, 2, "account2", "ada@orbital.dev", plan: "pro", usage: (5, 9, 4, 12)),
             ])),
         ]
+        let sampleTerminal = TerminalSetupStatus(
+            shims: [
+                .init(kind: .claude, shimInstalled: true, realBinary: "/Users/ada/.local/bin/claude"),
+                .init(kind: .codex, shimInstalled: true, realBinary: "/opt/homebrew/bin/codex"),
+            ],
+            rcFiles: [
+                .init(path: "/Users/ada/.zshrc", state: .last),
+                .init(path: "/Users/ada/.bashrc", state: .absent),
+            ]
+        )
+        let sampleDoctor: [DoctorFinding] = [
+            DoctorFinding(level: .ok, message: "no problems found"),
+            DoctorFinding(level: .warn, message: "Claude Code work: the sign-in runs out in 3 day(s) unless it is used"),
+            DoctorFinding(level: .note, message: "/Users/ada/.bashrc: no Switcher PATH line"),
+        ]
 
         return [
-            Fixture(name: "01-claude", model: model(boards())),
-            Fixture(name: "02-antigravity", model: model(boards(), selected: .antigravity)),
+            Fixture(name: "00-overview", model: model(boards(), sandboxes: sampleSandboxes, selected: .overview, cli: tight)),
+            Fixture(name: "01-claude", model: model(boards(), cli: cli())),
+            Fixture(name: "02-antigravity", model: model(boards(), sandboxes: sampleSandboxes, selected: .antigravity, cli: cli())),
             Fixture(name: "03-ccsame-offer", model: model(boards(), ccSame: found)),
             Fixture(name: "04-ccsame-running", model: model(boards(), ccSame: foundRunning)),
             Fixture(name: "05-switching-asked", model: model(boards(), job: SwitchJob(
@@ -248,24 +315,43 @@ enum Snapshot {
             Fixture(name: "10-states-hover", model: model(boards(claude: edgeRows, claudeRunning: false, interrupted: true)),
                     staged: MenuView.Staged(hover: grace)),
             Fixture(name: "11-remove-confirm", model: model(boards()), staged: MenuView.Staged(confirmRemove: kat)),
+            Fixture(name: "11b-rename", model: model(boards()), staged: MenuView.Staged(rename: grace)),
             Fixture(name: "12-add-confirm", model: model(boards()), staged: MenuView.Staged(confirmAdd: true)),
             Fixture(name: "13-not-installed", model: model(boards(antigravityInstalled: false), selected: .antigravity)),
 
-            Fixture(name: "14-cli", model: model(boards(claude: short), cli: cli()), staged: both),
-            Fixture(name: "15-cli-not-installed", model: model(boards(claude: short), cli: cli(installed: false)), staged: both),
-            Fixture(name: "16-cli-collapsed", model: model(boards(), cli: cli()), staged: MenuView.Staged(cli: .init(expanded: []))),
-            Fixture(name: "17-cli-add", model: model(boards(claude: short), cli: cli(renew: true), cliJustInstalled: true),
-                    staged: MenuView.Staged(cli: .init(expanded: [.claude], adding: .claude, hover: "claude:work"))),
-            Fixture(name: "18-cli-headroom", model: model(boards(claude: short), cli: tight), staged: both),
+            Fixture(name: "14-cli-claude", model: model(boards(), selected: .claudeCode, cli: cli())),
+            Fixture(name: "15-cli-not-installed", model: model(boards(), selected: .claudeCode, cli: cli(installed: false))),
+            Fixture(name: "16-cli-codex", model: model(boards(), selected: .codex, cli: cli())),
+            Fixture(name: "17-cli-add", model: model(boards(), selected: .claudeCode, cli: cli(renew: true), cliJustInstalled: true),
+                    staged: MenuView.Staged(hover: "claude:work", addingCLI: .claude)),
+            Fixture(name: "17b-cli-rename", model: model(boards(), selected: .claudeCode, cli: cli()),
+                    staged: MenuView.Staged(rename: "claude:work")),
+            Fixture(name: "17c-cli-remove", model: model(boards(), selected: .claudeCode, cli: cli()),
+                    staged: MenuView.Staged(confirmRemove: "claude:work")),
+            Fixture(name: "18-cli-headroom", model: model(boards(), selected: .claudeCode, cli: tight)),
+            Fixture(name: "18b-remaining-mode", model: model(boards(), selected: .claudeCode, cli: tight, quotaMode: .remaining)),
+            Fixture(name: "19-privacy", model: model(boards(), selected: .overview, cli: cli(), hideEmails: true)),
 
-            Fixture(name: "20-settings-general", model: model(boards()), settings: .general, page: .init(openAtLogin: true)),
-            Fixture(name: "20-settings-general-meter", model: model(boards(), cli: tight), settings: .general, page: .init(openAtLogin: true)),
-            Fixture(name: "21-settings-accounts", model: model(boards(claude: edgeRows)), settings: .accounts,
+            Fixture(name: "20-settings-general", model: model(boards(), cli: cli()), settings: .general, page: .init(openAtLogin: true)),
+            Fixture(name: "20-settings-general-meter", model: model(boards(), cli: tight, menuBarStyle: .barsPercent, globalHotkey: .optionShiftS),
+                    settings: .general, page: .init(openAtLogin: true)),
+            Fixture(name: "21-settings-accounts", model: model(boards(claude: edgeRows), cli: cli()), settings: .accounts,
                     page: .init(hover: AccountsSettings.key(.claude, grace))),
             Fixture(name: "22-settings-accounts-ccsame", model: model(boards(), ccSame: found), settings: .accounts),
             Fixture(name: "23-settings-accounts-remove", model: model(boards(antigravityInstalled: false)), settings: .accounts,
                     page: .init(confirmRemove: AccountsSettings.key(.claude, kat))),
+            Fixture(name: "23b-settings-accounts-rename", model: model(boards()), settings: .accounts,
+                    page: .init(rename: AccountsSettings.key(.claude, grace))),
+            Fixture(name: "24-settings-terminal-doctor",
+                    model: model(boards(), cli: cli(), terminalStatus: sampleTerminal, doctorFindings: sampleDoctor),
+                    settings: .terminal),
             Fixture(name: "27-settings-about", model: model(boards()), settings: .about),
+            Fixture(name: "27b-settings-about-update",
+                    model: model(boards(), updateResult: .updateAvailable(
+                        current: "1.0.0",
+                        release: ReleaseInfo(tagName: "v1.1.0", name: "Switcher 1.1.0", htmlURL: URL(string: "https://github.com/raydocs/switcher/releases/tag/v1.1.0")!)
+                    )),
+                    settings: .about),
         ]
     }
 }
@@ -332,12 +418,13 @@ struct Make {
             setAsideAt: current ? nil : Date().addingTimeInterval(-9 * 86400), quota: quota)
     }
 
-    func cli(_ kind: CLIKind, _ number: Int, _ name: String, _ email: String?, plan: String? = nil, active: Bool = false,
+    func cli(_ kind: CLIKind, _ number: Int, _ name: String, _ email: String?, alias: String? = nil, plan: String? = nil, active: Bool = false,
              signedIn: Bool = true, goodDays: Double? = nil,
              usage: (five: Double, week: Double, resetHours: Double, minutesAgo: Double)?, error: CLIQuotaError? = nil,
              scoped: (String, Double)? = nil, weekResetHours: Double = 90) -> CLIRow {
-        let folder = "/Users/ada/" + (kind == .claude ? ".claude" : ".codex")
-        let path = name == "default" ? "" : "\(kind.envVar)='\(folder)-profiles/\(name)' "
+        let profile = CLIProfile(kind: kind, name: name,
+                                 path: name == "default" ? "/Users/ada/\(kind.defaultFolderName)" : "/Users/ada/\(kind.profilesFolderName)/\(name)",
+                                 isDefault: name == "default")
         let quota = usage.map { u in
             CLIQuota(windows: [
                 CLIQuotaWindow(label: "5h", usedPercent: u.five, resetsAt: Date().addingTimeInterval(u.resetHours * 3600)),
@@ -346,9 +433,9 @@ struct Make {
             source: "fixture", observedAt: Date().addingTimeInterval(-u.minutesAgo * 60), plan: plan)
         }
         return CLIRow(
-            kind: kind, number: number, name: name, isDefault: name == "default", isActive: active, email: email, plan: plan,
+            kind: kind, number: number, name: name, alias: alias, isDefault: name == "default", isActive: active, email: email, plan: plan,
             signIn: signedIn ? .good(until: goodDays.map { Date().addingTimeInterval($0 * 86400) }) : .out,
-            loginCommand: path + (kind == .claude ? "claude auth login" : "codex login"),
+            loginCommand: kind.loginCommand(profile),
             quota: quota,
             quotaError: error,
             headroom: CLIUsage.headroom(quota, signedIn: signedIn, now: Date(), lastActivity: nil))

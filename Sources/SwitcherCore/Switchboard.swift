@@ -56,12 +56,15 @@ public final class Switchboard {
     /// Whether cc-same's app or agent runs (replaced in tests).
     public var ccSameRunning: () -> Bool = CCSameImport.isRunning
     public let antigravityUsage: AntigravityUsage
+    public let sandboxes: AntigravitySandboxes
 
-    public init(env: Env = .live, claude: Provider? = nil, antigravity: Provider? = nil) {
+    public init(env: Env = .live, claude: Provider? = nil, antigravity: Provider? = nil,
+                sandboxes: AntigravitySandboxes? = nil, antigravityUsage: AntigravityUsage? = nil) {
         self.env = env
         self.claude = claude ?? .claude(env: env)
         self.antigravity = antigravity ?? .antigravity(env: env)
-        self.antigravityUsage = AntigravityUsage(env: env)
+        self.antigravityUsage = antigravityUsage ?? AntigravityUsage(env: env)
+        self.sandboxes = sandboxes ?? AntigravitySandboxes(env: env)
     }
 
     public func provider(_ id: ProviderID) -> Provider {
@@ -100,7 +103,7 @@ public final class Switchboard {
     }
 
     /// A read of every app, cheap enough to refresh whenever the menu opens.
-    public func board() -> [AppBoard] {
+    public func board(now: Date = Date()) -> [AppBoard] {
         let roster = noteSignedIn()
         let usage = ClaudeUsage.latest(env, roster: roster)
         let quotas = antigravityUsage.cached()
@@ -112,7 +115,9 @@ public final class Switchboard {
                 let s = saved[slot.account]
                 var u = p == .claude ? usage[slot.account] : nil
                 // The open account may be filling a new 5-hour window Claude has not read yet.
-                if slot.account == current, let a = u, a.age() > 5 * 3600 { u?.fiveHour = nil }
+                if slot.account == current, let a = u, a.age(now: now) > 5 * 3600 { u?.fiveHour = nil }
+                let rawQuota = p == .antigravity ? quotas[slot.account] : nil
+                let displayQuota = rawQuota?.current(now: now, activeInRunningApp: p == .antigravity && slot.account == current && prov.app.isRunning)
                 return AccountRow(
                     slot: slot,
                     isCurrent: slot.account == current,
@@ -120,11 +125,16 @@ public final class Switchboard {
                     setAsideAt: s.map { Date(timeIntervalSince1970: $0.setAsideAt) },
                     probablyExpired: s?.probablyExpired ?? false,
                     usage: u,
-                    quota: p == .antigravity ? quotas[slot.account] : nil
+                    quota: displayQuota
                 )
             }
             return AppBoard(provider: p, installed: prov.app.isInstalled, running: prov.app.isRunning, current: current, rows: rows, interrupted: prov.vault.hasInterruptedSwap)
         }
+    }
+
+    /// Parallel Antigravity sandboxes with their live running state and last cached quotas.
+    public func sandboxBoard() -> [AntigravitySandbox] {
+        sandboxes.list(quotas: antigravityUsage.cached())
     }
 
     /// Every Antigravity account's keychain value: the live one for the account in use, the saved
@@ -142,13 +152,19 @@ public final class Switchboard {
         return out
     }
 
-    /// Read every Antigravity account's quota from Google, a few at a time.
+    /// Read every Antigravity account's quota from Google (both main/saved accounts and parallel
+    /// sandboxes), concurrently.
     @discardableResult
     public func refreshAntigravityUsage() async -> [String: AntigravityQuota] {
         let usage = antigravityUsage
+        let mainTokens = antigravityKeyrings()
+        let sandboxTokens = sandboxes.allTokenPayloads()
         return await withTaskGroup(of: (String, AntigravityQuota).self) { group in
-            for (account, value) in antigravityKeyrings() {
+            for (account, value) in mainTokens {
                 group.addTask { (account, await usage.refresh(account: account, keyring: value)) }
+            }
+            for item in sandboxTokens {
+                group.addTask { (item.key, await usage.refresh(account: item.key, keyring: item.payload)) }
             }
             var out: [String: AntigravityQuota] = [:]
             for await (a, q) in group { out[a] = q }
@@ -158,23 +174,27 @@ public final class Switchboard {
 
     /// Switch an app to `account` (nil: signed out, to add another account).
     @discardableResult
-    public func switchTo(_ p: ProviderID, account: String?, alwaysLaunch: Bool = true, cancel: CancelToken? = nil, waiting: ((TimeInterval) -> Void)? = nil) throws -> SwitchResult {
-        let result = try provider(p).switchTo(account, alwaysLaunch: alwaysLaunch, cancel: cancel, waiting: waiting)
+    public func switchTo(_ p: ProviderID, account: String?, alwaysLaunch: Bool = true, cancel: CancelToken? = nil,
+                         phase: ((SwitchStage) -> Void)? = nil,
+                         waiting: ((TimeInterval) -> Void)? = nil) throws -> SwitchResult {
+        let result = try provider(p).switchTo(account, alwaysLaunch: alwaysLaunch, cancel: cancel, phase: phase, waiting: waiting)
         noteSignedIn()
         return result
     }
 
     /// Next Account: the next number after the one in use that has a sign-in set aside.
-    public func nextAccount(_ p: ProviderID) -> Slot? {
+    public func nextAccount(_ p: ProviderID, excluding archive: ProfileArchive = .init()) -> Slot? {
         let prov = provider(p)
         let current = prov.current()?.id
-        return noteSignedIn().next(p, after: current) { prov.vault.isSaved($0.account) }
+        return noteSignedIn().next(p, after: current) {
+            !archive.contains($0.archiveKey(p)) && prov.vault.isSaved($0.account)
+        }
     }
 
     /// Take an account off the list and forget its saved sign-in. Not the one in use: it would
     /// join again at once.
-    public func remove(_ p: ProviderID, account: String, lockTimeout: TimeInterval = 30) throws {
-        let lock = try FileLock(claude.lockURL, timeout: lockTimeout)
+    public func remove(_ p: ProviderID, account: String, lockTimeout: TimeInterval = 30, expected: AccountRow? = nil) throws {
+        let lock = try FileLock(provider(p).lockURL, timeout: lockTimeout)
         defer { withExtendedLifetime(lock) {} }
         if provider(p).vault.hasInterruptedSwap {
             throw SwitcherError.message(L10n.t("A switch was cut short. Quit the app once so it is finished, then remove the account.", "有一次切换被中断。先退出该应用一次让它完成，再删除账号。"))
@@ -182,8 +202,17 @@ public final class Switchboard {
         if provider(p).current()?.id == account {
             throw SwitcherError.message("That account is signed in. Switch to another one first.")
         }
-        try provider(p).vault.forget(account)
-        try Roster.edit(env) { $0.remove(p, account) }
+        try Roster.edit(env) { roster in
+            let vault = provider(p).vault
+            if let expected {
+                let date = vault.isSaved(account) ? Date(timeIntervalSince1970: vault.about(vault.dir(account)).setAsideAt) : nil
+                guard !expected.isCurrent, roster.slot(p, account) == expected.slot, date == expected.setAsideAt else {
+                    throw SwitcherError.message("Account changed")
+                }
+            }
+            try vault.forget(account)
+            roster.remove(p, account)
+        }
     }
 
     public func resolve(_ p: ProviderID, _ query: String) -> Slot? { noteSignedIn().resolve(p, query) }

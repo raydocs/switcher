@@ -15,11 +15,19 @@ import Testing
         }
         let profiles = CLIProfiles(env: box.env)
         for p in profiles.list(kind) where !p.isDefault {
-            let tools = kind == .claude ? ["agents", "commands", "skills"] : ["skills", "rules", "prompts"]
+            let tools = switch kind {
+            case .claude: ["agents", "commands", "skills"]
+            case .codex: ["skills", "rules", "prompts"]
+            case .agy: ["skills"]
+            }
             let expected = p.name == "tools" ? tools : []
             #expect(try profiles.applyLinks(p) == expected)
             #expect(try profiles.applyLinks(p).isEmpty)
             #expect(profiles.checkLinks(p).map(\.item) == expected)
+            if kind == .agy {
+                #expect(box.mode(p.path + "/antigravity-cli/cache/antigravity-keyring-unavailable") == 0o600)
+                #expect(!box.isLink(p.path + "/antigravity-cli/conversations"))
+            }
             #expect(!box.isLink(p.path + "/history.jsonl"))
             #expect(!box.isLink(p.path + "/extra.md"))
         }
