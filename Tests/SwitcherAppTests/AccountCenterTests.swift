@@ -6,6 +6,21 @@ import Testing
         try #require(Snapshot.fixtures().first { $0.name == "21-settings-accounts" }).model
     }
 
+    @Test func toolbarUsesOnlyVisibleAccountsAndKeepsRemovalGuards() throws {
+        let model = try sample()
+        let all = model.accounts(in: .all)
+        let keys = Set(all.map(\.archiveKey))
+        let mixed = LibrarySelection(rows: all, keys: keys)
+        #expect(!mixed.canArchive && !mixed.canReview)
+        let missing = LibrarySelection(rows: model.accounts(in: .missing), keys: keys)
+        #expect(missing.items.count == 2)
+        #expect(missing.canArchive && missing.canReview)
+        let empty = LibrarySelection(rows: [], keys: keys)
+        #expect(!empty.canArchive && !empty.canReview)
+        let cli = LibrarySelection(rows: model.accounts(in: .tool(.claudeCode)).filter { !$0.protected }, keys: keys)
+        #expect(cli.canArchive && !cli.canReview)
+    }
+
     @Test func groupAndFavoriteFollowIdentityThroughArchive() throws {
         let model = try sample()
         let grace = try #require(model.accounts(in: .all, query: "HOPPER").first)

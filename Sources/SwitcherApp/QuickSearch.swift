@@ -11,7 +11,7 @@ struct QuickSearch: View {
     @State private var hovered: String?
     @Environment(\.staticRender) private var staticRender
 
-    static var prompt: String { L.t("Search all accounts…", "搜索所有账号…") }
+    static var prompt: String { L.t("Switch account…", "切换账号…") }
 
     init(model: AppModel, initialQuery: String, close: @escaping () -> Void) {
         self.model = model
@@ -74,7 +74,7 @@ struct QuickSearch: View {
         let selected = selection ?? choices.first
         VStack(spacing: Metrics.gap) {
             HStack(spacing: 9) {
-                Image(systemName: "magnifyingglass").foregroundStyle(Color.accentColor)
+                Image(systemName: "magnifyingglass").foregroundStyle(Color.libraryAccent)
                 if staticRender {
                     Text(query.isEmpty ? Self.prompt : query).frame(maxWidth: .infinity, alignment: .leading)
                 } else {
@@ -85,7 +85,9 @@ struct QuickSearch: View {
                     }, submit: { choose(selected) }, cancel: close)
                 }
                 Button("esc", action: close)
-                    .font(.callout).buttonStyle(SoftButtonStyle(compact: true))
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .buttonStyle(LibraryButton())
                     .accessibilityLabel(L.t("Close search", "退出搜索"))
             }
             .font(.system(size: 15))
@@ -124,7 +126,7 @@ struct QuickSearch: View {
     private func row(_ match: Match, selected: Bool) -> some View {
         Button { choose(match.id) } label: {
             HStack(spacing: 10) {
-                Image(systemName: match.tool.symbol).frame(width: 20).foregroundStyle(.secondary)
+                ToolMark(tool: match.tool).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(match.label.title).font(.body.weight(.medium)).truncationMode(.middle)
                     Text(match.detail).font(.subheadline).foregroundStyle(.secondary)
@@ -132,19 +134,20 @@ struct QuickSearch: View {
                 Spacer(minLength: 0)
                 if match.current {
                     Text(L.t("Current", "当前使用"))
+                        .fixedSize()
                 } else if !match.available {
                     Text(L.t("Unavailable", "不可用"))
-                } else if selected || hovered == match.id {
-                    Image(systemName: "return").foregroundStyle(Color.accentColor)
+                        .fixedSize()
+                } else {
+                    Image(systemName: "return").foregroundStyle(Color.libraryAccent)
+                        .opacity(selected || hovered == match.id ? 1 : 0)
+                        .accessibilityHidden(true)
                 }
             }
             .lineLimit(1).font(.callout)
             .padding(.horizontal, Metrics.rowH).frame(height: 46)
-            .background(selected ? Fill.tint : (hovered == match.id ? Fill.hover : .clear),
-                        in: RoundedRectangle(cornerRadius: Metrics.radius))
-            .contentShape(Rectangle())
         }
-        .buttonStyle(RowButtonStyle(highlighted: false, current: false, focused: false))
+        .buttonStyle(LibraryButton(selected: selected))
         .foregroundStyle(match.available ? Color.primary : .secondary)
         .disabled(!match.available)
         .accessibilityAddTraits(selected ? .isSelected : [])

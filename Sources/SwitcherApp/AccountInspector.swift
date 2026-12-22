@@ -24,6 +24,7 @@ struct AccountInspector: View {
     let archived: Bool
     let organize: () -> Void
     let review: () -> Void
+    let close: () -> Void
     @State private var draft = ""
     @State private var grouping = false
     @State private var editingAlias = false
@@ -41,11 +42,14 @@ struct AccountInspector: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
+                Button(action: close) { Image(systemName: "xmark").frame(width: 26, height: 26) }
+                    .help(L.t("Close details", "关闭详情")).keyboardShortcut(.cancelAction)
                 Text(L.t("Details", "详情")).font(.headline).foregroundStyle(.secondary)
                 Spacer()
                 Button { model.favorite(items, enabled: !pinned) } label: {
                     Image(systemName: pinned ? "star.fill" : "star").foregroundStyle(pinned ? Color.yellow : .secondary)
                 }.help(pinned ? L.t("Unfavorite", "取消收藏") : L.t("Favorite", "收藏"))
+                    .disabled(items.contains { $0.libraryKey == nil })
                 Menu {
                     ForEach(groups, id: \.self) { name in Button(model.visibleText(name)) { model.organize(items, group: name) } }
                     Button(L.t("New Group…", "新建分组…")) { draft = ""; grouping = true }
@@ -54,9 +58,9 @@ struct AccountInspector: View {
                         Button(L.t("Remove from Group", "移出分组")) { model.organize(items, group: "") }
                     }
                 } label: { Label(L.t("Group", "分组"), systemImage: "folder") }
-                .fixedSize()
+                .fixedSize().disabled(items.contains { $0.libraryKey == nil })
             }
-            .buttonStyle(.plain).disabled(items.contains { $0.libraryKey == nil })
+            .buttonStyle(LibraryButton())
             .frame(height: 56).padding(.horizontal, 22)
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
@@ -87,7 +91,7 @@ struct AccountInspector: View {
         }
         return VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 14) {
-                Avatar(label: label.title, seed: item.id).scaleEffect(1.5).frame(width: 44, height: 44)
+                ToolMark(tool: item.tool).scaleEffect(1.25).frame(width: 44, height: 44)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(label.title).font(.title2.weight(.semibold)).textSelection(.enabled)
                     Text(label.detail).foregroundStyle(.secondary).font(.callout)

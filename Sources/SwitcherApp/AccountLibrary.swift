@@ -1,6 +1,17 @@
 import Foundation
 import SwitcherCore
 
+struct LibrarySelection {
+    let items: [CleanupItem]
+
+    init(rows: [CleanupItem], keys: Set<String>) {
+        items = rows.filter { keys.contains($0.archiveKey) }
+    }
+
+    var canArchive: Bool { !items.isEmpty && !items.contains(where: \.protected) }
+    var canReview: Bool { !items.isEmpty && items.allSatisfy(\.canRemove) }
+}
+
 enum LibrarySection: Hashable {
     case all, favorites, attention, missing, duplicates, archived, idle, tool(ToolID), group(String)
 

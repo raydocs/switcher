@@ -302,6 +302,7 @@ enum Snapshot {
 
         return [
             Fixture(name: "00-overview", model: model(boards(), sandboxes: sampleSandboxes, selected: .overview, cli: tight)),
+            Fixture(name: "00-search", model: model(boards(), selected: .overview, cli: cli()), staged: MenuView.Staged(search: "work")),
             Fixture(name: "01-claude", model: model(boards(), cli: cli())),
             Fixture(name: "02-antigravity", model: model(boards(), sandboxes: sampleSandboxes, selected: .antigravity, cli: cli())),
             Fixture(name: "03-ccsame-offer", model: model(boards(), ccSame: found)),

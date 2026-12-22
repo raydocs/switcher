@@ -33,7 +33,8 @@
   takes about two seconds.
 - **Next account.** One button moves to the next account in your list, skipping the ones you turned off.
 - **Find and organize accounts.** Press ⌘K in the menu to search visible tools, then use ↑↓ and Return.
-  Open Manage Accounts to favorite, group or select multiple accounts with Shift or ⌘. The 30-day filter
+  In Manage Accounts, double-click a row to open details, favorite or group an account.
+  Use checkboxes, Shift or ⌘ to select multiple accounts. The 30-day filter
   counts only recorded successful choices in this app, excluding unknown dates and active accounts.
   When adding a CLI profile here, share tools, settings and history, share only tools or share nothing.
 - **Clean up old profiles.** Open Settings → Accounts → Manage accounts. Search by name or app,
