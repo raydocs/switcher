@@ -49,6 +49,7 @@ struct CLIRow: Equatable, Identifiable {
     var accountKey: String? = nil
     var credentialFingerprint: String? = nil
     var cleanupIdentity: CLIProfiles.CleanupIdentity? = nil
+    var sharing: CLIProfiles.Sharing? = nil
     /// Latest window `resetsAt` crossed since `quota.observedAt`, once `resetGrace` elapsed.
     var crossedResetAt: Date? = nil
 

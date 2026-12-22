@@ -83,6 +83,24 @@ extension CLIProfiles {
         return CleanupIdentity(profile: p, device: st.st_dev, inode: st.st_ino, birth: birth)
     }
 
+    /// Logical size, not reclaimable blocks: APFS clones can still share physical storage.
+    public func privateFileBytes(_ expected: CleanupIdentity) -> Int64? {
+        let root = expected.profile.path
+        guard cleanupIdentity(expected.profile) == expected,
+              let entries = fm.enumerator(atPath: root) else { return nil }
+        var total: Int64 = 0
+        for case let name as String in entries {
+            var info = stat()
+            guard !Task.isCancelled, lstat(root + "/" + name, &info) == 0 else { return nil }
+            if info.st_dev != expected.device {
+                entries.skipDescendants()
+            } else if info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 {
+                total += info.st_size
+            }
+        }
+        return cleanupIdentity(expected.profile) == expected ? total : nil
+    }
+
     /// Batch removal never runs logout or redirects the active pointer. Treat unreadable,
     /// malformed and partial credentials as protected, even when signIn reports signedOut.
     public func removeInactive(_ expected: CleanupIdentity, keychain: CLIKeychain, toTrash: Bool = true) throws {
@@ -93,23 +111,49 @@ extension CLIProfiles {
         guard cleanupIdentity(p) == expected else { throw changed }
         let folder = try lockForRemoval(p)
         defer { try? folder.close() }
+        let current = active(p.kind)
+        guard current.isDefault || (current.path != p.path && cleanupIdentity(current)?.inode != expected.inode),
+              credentialsAbsent(p, keychain: keychain), cleanupIdentity(p) == expected else { throw changed }
+        try dispose(p, toTrash: toTrash)
+        CLIQuotaCache(env: env).remove(for: p)
+    }
+
+    private func credentialsAbsent(_ p: CLIProfile, keychain: CLIKeychain) -> Bool {
         let credential: String
         switch p.kind {
         case .claude:
-            guard keychain.confirmedAbsent(service: claudeKeychainService(configDir: p.path), account: nil) else { throw changed }
+            guard keychain.confirmedAbsent(service: claudeKeychainService(configDir: p.path), account: nil) else { return false }
             credential = "/.credentials.json"
         case .codex:
-            guard keychain.confirmedAbsent(service: codexKeychainService, account: codexKeychainAccount(path: p.path)) else { throw changed }
+            guard keychain.confirmedAbsent(service: codexKeychainService, account: codexKeychainAccount(path: p.path)) else { return false }
             credential = "/auth.json"
         case .agy:
             credential = "/antigravity-cli/antigravity-oauth-token"
         }
         var st = stat()
-        let current = active(p.kind)
-        guard current.isDefault || (current.path != p.path && cleanupIdentity(current)?.inode != expected.inode),
-              lstat(p.path + credential, &st) != 0, errno == ENOENT, cleanupIdentity(p) == expected else { throw changed }
+        return lstat(p.path + credential, &st) != 0 && errno == ENOENT
+    }
+
+    /// A confirmation in Account Center names a particular inactive login. Keep the pointer
+    /// locked across logout so another Switcher process cannot select it in the meantime.
+    public func removeReviewed(_ expected: CleanupIdentity, fingerprint: String, keychain: CLIKeychain,
+                               toTrash: Bool = true, logout: () -> Void) throws {
+        let p = expected.profile
+        let lock = try pointerLock(p.kind)
+        defer { withExtendedLifetime(lock) {} }
+        let changed = SwitcherError.message(L10n.t("Profile changed. Refresh and review it again.", "配置已变化，请刷新后重新核对。"))
+        func inactive() -> Bool {
+            let current = active(p.kind)
+            return cleanupIdentity(p) == expected && (current.isDefault || (current.path != p.path && cleanupIdentity(current)?.inode != expected.inode))
+        }
+        guard inactive() else { throw changed }
+        let folder = try lockForRemoval(p)
+        defer { try? folder.close() }
+        guard inactive(), credentialFingerprint(p, keychain: keychain) == fingerprint else { throw changed }
+        logout()
+        guard credentialFingerprint(p, keychain: keychain) == fingerprint || credentialsAbsent(p, keychain: keychain),
+              inactive() else { throw changed }
         try dispose(p, toTrash: toTrash)
-        CLIQuotaCache(env: env).remove(for: p)
     }
 
     /// Remove an account: never the default one. When it is the active account, new processes go

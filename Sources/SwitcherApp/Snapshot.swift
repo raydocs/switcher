@@ -42,6 +42,10 @@ enum Snapshot {
                     let url = out.appendingPathComponent("\(fixture.name)-native-\(lang).png")
                     try renderInWindow(SettingsPage(model: fixture.model, tab: tab, staged: fixture.page), to: url)
                     if fixture.name == "21-settings-accounts" {
+                        try renderInWindow(AccountCenter(model: fixture.model).frame(width: 1040, height: 676),
+                                           to: out.appendingPathComponent("center-native-\(lang).png"))
+                        try renderInWindow(AddProfile(model: fixture.model, preferred: .tool(.codex)).background(Color(nsColor: .windowBackgroundColor)),
+                                           to: out.appendingPathComponent("add-native-\(lang).png"))
                         for review in [false, true] {
                             let name = review ? "cleanup-review" : "cleanup"
                             try renderInWindow(ProfileCleanup(model: fixture.model, previewReview: review).background(Color(nsColor: .windowBackgroundColor)),

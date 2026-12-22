@@ -302,6 +302,20 @@ public final class CLIProfiles {
     public func activate(_ profile: CLIProfile, keychain: CLIKeychain) throws {
         let lock = try pointerLock(profile.kind)
         defer { withExtendedLifetime(lock) {} }
+        try activateLocked(profile, keychain: keychain)
+    }
+
+    public func activate(_ profile: CLIProfile, keychain: CLIKeychain, folder: CleanupIdentity?, fingerprint: String?) throws {
+        let lock = try pointerLock(profile.kind)
+        defer { withExtendedLifetime(lock) {} }
+        guard profile.isDefault || (folder != nil && cleanupIdentity(profile) == folder),
+              let fingerprint, credentialFingerprint(profile, keychain: keychain) == fingerprint else {
+            throw SwitcherError.message(L10n.t("Profile changed. Refresh and select it again.", "配置已变化，请刷新后重新选择。"))
+        }
+        try activateLocked(profile, keychain: keychain)
+    }
+
+    private func activateLocked(_ profile: CLIProfile, keychain: CLIKeychain) throws {
         if profile.kind == .agy, !profile.isDefault, signIn(profile, keychain: keychain).state != .signedIn {
             throw SwitcherError.message("\(profile.name) has no usable agy sign-in yet")
         }

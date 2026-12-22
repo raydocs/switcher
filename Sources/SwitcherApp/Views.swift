@@ -13,6 +13,7 @@ struct MenuView: View {
         var rename: String?
         var confirmAdd = false
         var addingCLI: CLIKind?
+        var search: String?
     }
 
     private let staged: Staged
@@ -20,7 +21,8 @@ struct MenuView: View {
     @State private var renaming: String?
     @State private var confirmingAdd: Bool
     @State private var creatingSandbox = false
-    @State private var listHeight: CGFloat = 0
+    @State private var listHeight: CGFloat = 220
+    @State private var searching: Bool
     @AppStorage("ccSameOfferDismissed") private var ccSameDismissed = false
     @Environment(\.staticRender) private var staticRender
 
@@ -30,17 +32,38 @@ struct MenuView: View {
         _removing = State(initialValue: staged.confirmRemove)
         _renaming = State(initialValue: staged.rename)
         _confirmingAdd = State(initialValue: staged.confirmAdd)
+        _searching = State(initialValue: staged.search != nil)
     }
 
     private var busy: Bool { model.isBusy }
     private var tab: MenuTab { model.activeTab }
+    private var editing: Bool { removing != nil || renaming != nil || confirmingAdd || creatingSandbox }
 
     var body: some View {
         let _ = model.language
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: Metrics.gap) {
-                ToolTabs(model: model)
-                    .inert(busy)
+                if searching && !busy {
+                    QuickSearch(model: model, initialQuery: staged.search ?? "") { searching = false }
+                } else {
+                    Button { searching = true } label: {
+                        HStack(spacing: 9) {
+                            Image(systemName: "magnifyingglass")
+                            Text(QuickSearch.prompt)
+                            Spacer()
+                            Text("⌘K").font(.callout).padding(.horizontal, 5).padding(.vertical, 2)
+                                .background(Fill.card, in: RoundedRectangle(cornerRadius: 4))
+                        }
+                        .font(.system(size: 15))
+                        .padding(.horizontal, Metrics.rowH)
+                        .frame(height: 30)
+                    }
+                    .buttonStyle(QuietButtonStyle())
+                    .keyboardShortcut("k", modifiers: .command)
+                    .disabled(busy || editing)
+                    ToolTabs(model: model)
+                        .inert(busy)
+                }
                 if let job = model.job {
                     SwitchProgress(job: job, cancel: model.cancelSwitch)
                 }
@@ -48,11 +71,13 @@ struct MenuView: View {
                     BannerView(banner: banner) { model.banner = nil }
                         .allowsHitTesting(!busy)
                 }
-                if let found = model.ccSame, tab == .claude || tab == .overview, !ccSameDismissed || staticRender {
-                    CCSameOffer(found: found, importNow: model.importCCSame) { ccSameDismissed = true }
-                        .inert(busy)
+                if !searching || busy {
+                    if let found = model.ccSame, tab == .claude || tab == .overview, !ccSameDismissed || staticRender {
+                        CCSameOffer(found: found, importNow: model.importCCSame) { ccSameDismissed = true }
+                            .inert(busy)
+                    }
+                    activeContent
                 }
-                activeContent
             }
             .padding(Metrics.pad)
             Divider()
@@ -60,8 +85,13 @@ struct MenuView: View {
                 .inert(busy)
         }
         .frame(width: Metrics.width)
-        .background { if !staticRender { shortcuts } }
-        .onDisappear { if !staticRender { model.surfaceDisappeared() } }
+        .background { if !staticRender && !searching && !editing { shortcuts } }
+        .onDisappear {
+            searching = false
+            if !staticRender { model.surfaceDisappeared() }
+        }
+        .onChange(of: busy) { if busy { searching = false } }
+        .onChange(of: model.hideEmails) { searching = false }
         .onAppear {
             if !staticRender {
                 model.surfaceAppeared()
@@ -81,7 +111,6 @@ struct MenuView: View {
             renaming = nil
             confirmingAdd = false
             creatingSandbox = false
-            listHeight = 0
         }
         .task(id: model.banner?.id) {
             // A success message leaves by itself; errors and notes stay until dismissed.
@@ -359,7 +388,7 @@ struct MenuView: View {
                 content()
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
             }
-            .frame(height: listHeight > 0 ? min(listHeight, Metrics.listMaxHeight) : nil)
+            .frame(height: min(listHeight, Metrics.listMaxHeight))
             .scrollBounceBehavior(.basedOnSize)
         }
     }
@@ -370,6 +399,8 @@ struct MenuView: View {
     private var shortcuts: some View {
         ZStack {
             if !busy {
+                Button("") { searching = true }
+                    .keyboardShortcut("f", modifiers: .command)
                 switch tab {
                 case .overview:
                     ForEach(Array(model.visibleTools.prefix(9).enumerated()), id: \.element.id) { index, tool in
@@ -432,31 +463,28 @@ extension ProviderID {
 
 // MARK: Unified top tabs
 
-/// Compact icon-over-label segmented bar covering Overview + all visible desktop and CLI tools.
+/// Give longer tool names their natural width instead of truncating them to equal segments.
 struct ToolTabs: View {
     let model: AppModel
-    @Environment(\.colorScheme) private var scheme
+    @State private var hovered: MenuTab?
 
     var body: some View {
         let tabs = model.visibleTabs
-        HStack(spacing: 2) {
+        HStack(spacing: 0) {
             ForEach(tabs) { tab in
                 tabButton(tab)
             }
         }
-        .padding(3)
-        .background(Fill.card, in: RoundedRectangle(cornerRadius: Metrics.radius + 3, style: .continuous))
+        .overlay(alignment: .bottom) { Divider() }
     }
 
     private func indicatorColor(for tab: MenuTab) -> Color? {
         switch tab {
         case .overview:
-            let statuses: [CLIHeadroom.Status] = [
-                model.board(.antigravity)?.currentRow?.quota?.status() ?? .unknown,
-                model.cliBoard(.claude)?.active?.headroom.status ?? .unknown,
-                model.cliBoard(.codex)?.active?.headroom.status ?? .unknown,
-                model.cliBoard(.agy)?.active?.headroom.status ?? .unknown,
-            ]
+            let statuses = model.visibleTools.compactMap { tool -> CLIHeadroom.Status? in
+                if let kind = tool.cliKind { return model.cliBoard(kind)?.active?.headroom.status }
+                return tool == .antigravity ? model.board(.antigravity)?.currentRow?.quota?.status() : nil
+            }
             if statuses.contains(.out) { return .red }
             if statuses.contains(.low) { return .orange }
             return nil
@@ -516,11 +544,11 @@ struct ToolTabs: View {
         return Button {
             model.selectedTab = tab
         } label: {
-            VStack(spacing: 3) {
+            VStack(spacing: 2) {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: tab.symbol)
                         .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? .primary : .secondary)
+                        .foregroundStyle(selected ? Color.accentColor : .secondary)
                         .frame(height: 16)
                     if let dot {
                         Circle()
@@ -531,24 +559,25 @@ struct ToolTabs: View {
                 }
                 Text(tab.title)
                     .font(.caption.weight(selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? .primary : .secondary)
+                    .foregroundStyle(selected ? Color.accentColor : .secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }
             .opacity(installed ? 1 : 0.55)
-            .padding(.horizontal, 4)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 2)
+            .padding(.top, 3)
+            .padding(.bottom, 7)
             .frame(maxWidth: .infinity)
-            .background {
-                if selected {
-                    RoundedRectangle(cornerRadius: Metrics.radius, style: .continuous)
-                        .fill(Fill.raised(scheme))
-                        .shadow(color: .black.opacity(0.1), radius: 1, y: 0.5)
-                }
+            .background(hovered == tab ? Fill.hover : .clear, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(alignment: .bottom) {
+                if selected { Capsule().fill(Color.accentColor).frame(height: 2).padding(.horizontal, 4) }
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { inside in
+            if inside { hovered = tab } else if hovered == tab { hovered = nil }
+        }
         .help(tabHelp(tab))
         .accessibilityLabel(tabHelp(tab))
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -972,22 +1001,23 @@ struct Footer: View {
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
-        HStack(spacing: 12) {
-            Button(L.t("Settings…", "设置…")) {
-                NSApp.activate(ignoringOtherApps: true)
-                openSettings()
+        HStack(spacing: 5) {
+            Button {
+                AccountWindow.show(model, settings: openSettings)
+            } label: {
+                Label(L.t("Manage Accounts", "管理账号"), systemImage: "person.2")
             }
-            .keyboardShortcut(",", modifiers: .command)
+            .buttonStyle(SoftButtonStyle(kind: .tinted, compact: true))
             Spacer()
             Button {
                 model.refreshAllNow()
             } label: {
                 if model.isRefreshing {
                     Spinner(size: 11)
-                        .frame(width: 16, height: 16)
+                        .frame(width: 24, height: 24)
                 } else {
                     Image(systemName: "arrow.clockwise")
-                        .frame(width: 16, height: 16)
+                        .frame(width: 24, height: 24)
                 }
             }
             .disabled(model.isRefreshing)
@@ -997,19 +1027,33 @@ struct Footer: View {
                 model.hideEmails.toggle()
             } label: {
                 Image(systemName: model.hideEmails ? "eye.slash" : "eye")
-                    .frame(width: 16, height: 16)
+                    .frame(width: 24, height: 24)
             }
             .buttonStyle(QuietButtonStyle(tinted: model.hideEmails))
             .help(model.hideEmails
                 ? L.t("Show email addresses", "显示邮箱地址")
                 : L.t("Hide email addresses for screenshots or screen sharing", "隐藏邮箱地址（便于录屏或共享屏幕）"))
             .accessibilityLabel(model.hideEmails ? L.t("Show email addresses", "显示邮箱地址") : L.t("Hide email addresses", "隐藏邮箱地址"))
-            Button(L.t("Quit Switcher", "退出 Switcher")) { NSApp.terminate(nil) }
-                .keyboardShortcut("q", modifiers: .command)
+            Button {
+                NSApp.activate(ignoringOtherApps: true)
+                openSettings()
+            } label: {
+                Image(systemName: "gearshape").frame(width: 24, height: 24)
+            }
+            .keyboardShortcut(",", modifiers: .command)
+            .help(L.t("Settings… (⌘,)", "设置… (⌘,)"))
+            .accessibilityLabel(L.t("Settings…", "设置…"))
+            Divider().frame(height: 14)
+            Button { NSApp.terminate(nil) } label: {
+                Image(systemName: "power").frame(width: 24, height: 24)
+            }
+            .keyboardShortcut("q", modifiers: .command)
+            .help(L.t("Quit Switcher (⌘Q)", "退出 Switcher (⌘Q)"))
+            .accessibilityLabel(L.t("Quit Switcher", "退出 Switcher"))
         }
         .buttonStyle(QuietButtonStyle())
         .font(.callout)
-        .padding(.horizontal, Metrics.pad + Metrics.rowH)
+        .padding(.horizontal, Metrics.pad)
         .padding(.vertical, 9)
     }
 }

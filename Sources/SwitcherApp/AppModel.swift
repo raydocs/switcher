@@ -185,6 +185,9 @@ final class AppModel {
     static let hiddenToolsKey = "hiddenTools"
 
     private(set) var archive = ProfileArchive()
+    private(set) var favorites = Set<String>()
+    private(set) var profileGroups = [String: String]()
+    private(set) var lastChosen = [String: Date]()
     private(set) var allBoards: [AppBoard] = []
     var boards: [AppBoard] {
         guard !archive.keys.isEmpty else { return allBoards }
@@ -198,7 +201,15 @@ final class AppModel {
     private(set) var sandboxes: [AntigravitySandbox] = []
     /// Names of sandboxes currently launching, stopping, or healing.
     private(set) var sandboxBusy: Set<String> = []
-    private(set) var job: SwitchJob?
+    private var switchJob: SwitchJob?
+    private(set) var job: SwitchJob? {
+        get {
+            var value = switchJob
+            if let label = value?.targetLabel { value?.targetLabel = visibleText(label) }
+            return value
+        }
+        set { switchJob = newValue }
+    }
     private(set) var ccSame: CCSameImport.Found?
     /// Claude Code, Codex and Antigravity CLI in the terminal: their accounts, apart from the desktop apps.
     private(set) var allCLIBoards: [CLIBoard] = []
@@ -244,7 +255,15 @@ final class AppModel {
     /// Manual GitHub Release update check state in Settings → About.
     private(set) var checkingUpdate = false
     private(set) var updateResult: UpdateCheckResult?
-    var banner: Banner?
+    private var message: Banner?
+    var banner: Banner? {
+        get {
+            guard var result = message else { return nil }
+            result.text = visibleText(result.text)
+            return result
+        }
+        set { message = newValue }
+    }
     /// The active tab in the unified popover switcher.
     var selectedTab: MenuTab = .claude {
         didSet {
@@ -384,8 +403,8 @@ final class AppModel {
         self.allBoards = boards
         self.sandboxes = sandboxes
         self.ccSame = ccSame
-        self.job = job
-        self.banner = banner
+        self.switchJob = job
+        self.message = banner
         self.isPreview = true
         self.language = L10n.language
         self.hideEmails = hideEmails
@@ -408,6 +427,9 @@ final class AppModel {
         self.language = L10n.language
         let defaults = UserDefaults.standard
         self.archive = ProfileArchive(keys: Set(defaults.stringArray(forKey: "archivedProfiles") ?? []))
+        self.favorites = Set(defaults.stringArray(forKey: "favoriteProfiles") ?? [])
+        self.profileGroups = defaults.dictionary(forKey: "profileGroups") as? [String: String] ?? [:]
+        self.lastChosen = defaults.dictionary(forKey: "lastChosen") as? [String: Date] ?? [:]
         self.hideEmails = defaults.bool(forKey: Self.hideEmailsKey)
         if let raw = defaults.string(forKey: QuotaDisplayMode.settingKey),
            let mode = QuotaDisplayMode(rawValue: raw) {
@@ -643,13 +665,17 @@ final class AppModel {
 
     // MARK: Display helpers (aliases & privacy mode)
 
+    func visibleText(_ text: String) -> String {
+        hideEmails && text.contains("@") ? Privacy.redactDiagnostic(text, home: "") : text
+    }
+
     func displayEmail(_ email: String?) -> String? {
         Privacy.displayEmail(email, masked: hideEmails)
     }
 
     func displayLabel(_ slot: Slot) -> (title: String, subtitle: String?) {
         if let alias = slot.alias, !alias.isEmpty {
-            return (alias, displayEmail(slot.email))
+            return (visibleText(alias), displayEmail(slot.email))
         }
         if let email = displayEmail(slot.email) {
             return (email, nil)
@@ -667,9 +693,9 @@ final class AppModel {
         if let alias = row.alias, !alias.isEmpty {
             let showFolder = alias.lowercased() != row.name.lowercased() && (!row.isDefault || alias.lowercased() != folderTag.lowercased())
             if let shownEmail {
-                return (alias, showFolder ? "\(shownEmail) · \(folderTag)" : shownEmail)
+                return (visibleText(alias), showFolder ? "\(shownEmail) · \(folderTag)" : shownEmail)
             }
-            return (alias, showFolder ? folderTag : nil)
+            return (visibleText(alias), showFolder ? folderTag : nil)
         }
         if let shownEmail {
             return (shownEmail, folderTag)
@@ -842,6 +868,9 @@ final class AppModel {
                 self.cancel = nil
                 switch result {
                 case .success:
+                    if let target, let slot = self.board(p)?.rows.first(where: { $0.id == target })?.slot {
+                        self.recordChoice(slot.archiveKey(p))
+                    }
                     self.banner = Banner(kind: .success, text: target == nil ? L.signInToAdd(name) : L.switched(name, label ?? ""))
                 case .failure(let error):
                     if (error as? QuitError) == .cancelled {
@@ -1063,14 +1092,17 @@ final class AppModel {
         }
     }
 
-    private nonisolated static func readCLI(_ cli: CLIProfiles, _ keychain: CLIKeychain) -> [CLIBoard] {
+    private nonisolated static func readCLI(_ cli: CLIProfiles, _ keychain: CLIKeychain, retry: Bool = true) -> [CLIBoard] {
         let cache = CLIQuotaCache(env: cli.env)
         let snapshot = cache.snapshot()
-        let original = Dictionary(CLIKind.allCases.flatMap { cli.list($0) }.compactMap(cli.cleanupIdentity)
-            .map { ($0.profile.path, $0) }, uniquingKeysWith: { first, _ in first })
+        // Bracket the display read: a concurrent login must not pair A's label with B's action.
+        let original = Dictionary(CLIKind.allCases.flatMap { cli.list($0) }.map { p in
+            (p.path, (folder: cli.cleanupIdentity(p), fingerprint: cli.credentialFingerprint(p, keychain: keychain)))
+        }, uniquingKeysWith: { first, _ in first })
+        var changed = false
         let groups = Dictionary(uniqueKeysWithValues: CLICommands.list(cli, keychain: keychain).map { ($0.cli, $0) })
         let now = Date()
-        return CLIKind.allCases.compactMap { kind -> CLIBoard? in
+        let boards = CLIKind.allCases.compactMap { kind -> CLIBoard? in
             let activity = CLIUsage.lastActivity(kind, env: cli.env, now: now)
             let switchedAt = CLIUsage.pointerChangedAt(kind, env: cli.env)
             guard let group = groups[kind.rawValue] else { return nil }
@@ -1084,7 +1116,7 @@ final class AppModel {
                                        : snapshot.quota(for: p, accountKey: key)
                 return (p.id, (key, fp, quota))
             }) { a, _ in a }
-            var rows = group.profiles.map { e -> CLIRow in
+            var rows = group.profiles.compactMap { e -> CLIRow? in
                 let signIn: CLIRow.SignIn
                 switch e.signIn {
                 case "signedIn": signIn = .good(until: e.signInGoodUntil)
@@ -1106,21 +1138,26 @@ final class AppModel {
                         quota?.unusedResetValidUntil = nil
                     }
                 }
-                let candidate = original[e.path].flatMap { identity in
-                    cli.cleanupIdentity(identity.profile) == identity ? identity : nil
+                guard let before = original[e.path], let info, before.fingerprint == info.fingerprint,
+                      before.folder.map({ cli.cleanupIdentity($0.profile) == $0 }) != false else {
+                    changed = true
+                    return nil
                 }
+                let candidate = before.folder
                 return CLIRow(kind: kind, number: e.number, name: e.name, alias: e.alias, isDefault: e.isDefault, isActive: e.active,
-                              email: e.email, plan: e.plan ?? info?.quota?.plan, signIn: signIn,
+                              email: e.email, plan: e.plan ?? info.quota?.plan, signIn: signIn,
                               loginCommand: commands[e.path] ?? "", launchCommand: launches[e.path] ?? "", quota: quota,
                               headroom: CLIUsage.headroom(quota, signedIn: good, now: now, lastActivity: activity, isActive: e.active, switchedAt: switchedAt),
-                              accountKey: info?.accountKey, credentialFingerprint: info?.fingerprint,
+                              accountKey: info.accountKey, credentialFingerprint: info.fingerprint,
                               cleanupIdentity: candidate,
+                              sharing: candidate.flatMap { try? cli.sharing($0.profile) },
                               crossedResetAt: crossedResetAt)
             }
             rows = CLIBoard.markingBest(rows)
             let found = group.shimInstalled || CLIShim.findRealBinary(kind, env: cli.env) != nil
             return CLIBoard(kind: kind, shimInstalled: group.shimInstalled, commandFound: found, rows: rows)
         }
+        return changed && retry ? readCLI(cli, keychain, retry: false) : boards
     }
 
     private nonisolated static func profile(_ cli: CLIProfiles, _ kind: CLIKind, _ name: String) throws -> CLIProfile {
@@ -1149,7 +1186,7 @@ final class AppModel {
         queue.async {
             let result = Result {
                 let p = try Self.profile(cli, row.kind, row.name)
-                try cli.activate(p, keychain: keychain)
+                try cli.activate(p, keychain: keychain, folder: row.cleanupIdentity, fingerprint: row.credentialFingerprint)
             }
             let boards = Self.readCLI(cli, keychain)
             let seq = seqBox.next()
@@ -1157,6 +1194,7 @@ final class AppModel {
                 self.setCLI(boards, seq: seq)
                 switch result {
                 case .success:
+                    self.recordChoice(row.libraryKey)
                     let ready = self.cliBoard(row.kind)?.shimInstalled ?? false
                     self.banner = ready
                         ? Banner(kind: .success, text: L.cliNowUses(row.kind, self.displayCLIActiveLabel(row)))
@@ -1221,7 +1259,7 @@ final class AppModel {
     /// Add an account with one click: Switcher names the folder (`account2`, …), and the CLI's own
     /// sign-in runs in the background and opens the browser. If it ends without a sign-in, the
     /// new folder is removed again, so a cancelled add leaves nothing behind.
-    func addCLIAccount(_ kind: CLIKind) {
+    func addCLIAccount(_ kind: CLIKind, sharing: CLIProfiles.Sharing = .all) {
         if isPreview || cliStarting.contains(kind) || cliSigningIn[kind] != nil { return }
         cliStarting.insert(kind)
         let prefix = kind.rawValue + ":"
@@ -1230,7 +1268,7 @@ final class AppModel {
         })
         let cli = self.cli, keychain = self.cliKeychain
         queue.async {
-            let result = Result { try cli.add(kind, name: cli.suggestedName(kind, keychain: keychain, reserved: reserved)) }
+            let result = Result { try cli.add(kind, name: cli.suggestedName(kind, keychain: keychain, reserved: reserved), sharing: sharing) }
             Task { @MainActor in
                 self.cliStarting.remove(kind)
                 switch result {
@@ -1528,7 +1566,7 @@ final class AppModel {
     }
 
     /// Sign a CLI account out (bounded wait) and move its profile folder to the Trash.
-    func removeCLI(_ row: CLIRow, completion: @escaping @MainActor () -> Void) {
+    func removeCLI(_ row: CLIRow, reviewed: Bool = false, completion: @escaping @MainActor () -> Void) {
         guard !isPreview, canRemoveCLI(row), let expected = row.cleanupIdentity else { completion(); return }
         cliRemoving.insert(row.id)
         clearCLIQuotaState(row.id, clearAttempt: true)
@@ -1536,7 +1574,8 @@ final class AppModel {
         let kind = row.kind, name = row.name, rowID = row.id, label = displayCLIActiveLabel(row)
         DispatchQueue.global(qos: .userInitiated).async {
             var keychainLeft = false
-            if let p = try? Self.profile(cli, kind, name), cli.cleanupIdentity(p) == expected {
+            func logout() {
+                let p = expected.profile
                 if !kind.logoutArguments.isEmpty, cli.signIn(p, keychain: keychain).state != .signedOut,
                    let real = Self.realBinary(cli, kind)
                 {
@@ -1551,15 +1590,24 @@ final class AppModel {
                     keychainLeft = true
                 }
             }
+            let checked = Result {
+                if reviewed {
+                    guard let fingerprint = row.credentialFingerprint else { throw SwitcherError.message(L.t("Refresh and review this account.", "请刷新并重新核对账号。")) }
+                    try cli.removeReviewed(expected, fingerprint: fingerprint, keychain: keychain, logout: logout)
+                } else if cli.cleanupIdentity(expected.profile) == expected { logout() }
+            }
+            let leftOver = keychainLeft
             coreQueue.async {
                 let result = Result {
-                    let p = try Self.profile(cli, kind, name)
-                    try cli.remove(p, expected: expected)
-                    CLIQuotaCache(env: cli.env).remove(for: p)
+                    try checked.get()
+                    if !reviewed {
+                        let p = try Self.profile(cli, kind, name)
+                        try cli.remove(p, expected: expected)
+                    }
+                    CLIQuotaCache(env: cli.env).remove(for: expected.profile)
                 }
                 let boards = Self.readCLI(cli, keychain)
                 let seq = seqBox.next()
-                let leftOver = keychainLeft
                 Task { @MainActor in
                     self.cliRemoving.remove(rowID)
                     self.clearCLIQuotaState(rowID, clearAttempt: true)
@@ -2259,6 +2307,38 @@ final class AppModel {
     }
 
     // MARK: Account list
+
+    func favorite(_ items: [CleanupItem], enabled: Bool) {
+        let keys = items.compactMap(\.libraryKey)
+        if enabled { favorites.formUnion(keys) } else { favorites.subtract(keys) }
+        if !isPreview { UserDefaults.standard.set(favorites.sorted(), forKey: "favoriteProfiles") }
+    }
+
+    func organize(_ items: [CleanupItem], group: String) {
+        let name = group.trimmingCharacters(in: .whitespacesAndNewlines)
+        for key in items.compactMap(\.libraryKey) { profileGroups[key] = name.isEmpty ? nil : name }
+        if !isPreview { UserDefaults.standard.set(profileGroups, forKey: "profileGroups") }
+    }
+
+    private func recordChoice(_ key: String?) {
+        guard let key, !isPreview else { return }
+        lastChosen[key] = Date()
+        UserDefaults.standard.set(lastChosen, forKey: "lastChosen")
+    }
+
+    func privateBytes(_ identities: [CLIProfiles.CleanupIdentity]) async -> Int64? {
+        guard !isPreview, !identities.isEmpty else { return nil }
+        let cli = self.cli
+        let work = Task.detached(priority: .utility) { () -> Int64? in
+            var total: Int64 = 0
+            for identity in identities {
+                guard let size = cli.privateFileBytes(identity) else { return nil }
+                total += size
+            }
+            return total
+        }
+        return await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+    }
 
     func setAlias(_ p: ProviderID, _ account: String, _ alias: String?) {
         edit { try Roster.edit($0.env) { try $0.setAlias(p, account, alias) } }

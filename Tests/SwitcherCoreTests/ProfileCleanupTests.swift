@@ -3,6 +3,63 @@ import Testing
 @testable import SwitcherCore
 
 @Suite struct ProfileCleanupTests {
+    @Test func reviewedActionsRejectChangedLoginAndActiveRemoval() throws {
+        let box = CLIBox(), cli = CLIProfiles(env: box.env), kc = MemoryCLIKeychain()
+        let p = try cli.add(.codex, name: "work")
+        let folder = try #require(cli.cleanupIdentity(p))
+        box.write(p.path + "/auth.json", box.json(["OPENAI_API_KEY": "first"]))
+        let first = try #require(cli.credentialFingerprint(p, keychain: kc))
+        box.write(p.path + "/auth.json", box.json(["OPENAI_API_KEY": "second"]))
+        let second = try #require(cli.credentialFingerprint(p, keychain: kc))
+        var loggedOut = false
+        #expect(throws: (any Error).self) { try cli.activate(p, keychain: kc, folder: folder, fingerprint: first) }
+        #expect(cli.active(.codex).isDefault)
+        #expect(throws: (any Error).self) {
+            try cli.removeReviewed(folder, fingerprint: first, keychain: kc, toTrash: false) { loggedOut = true }
+        }
+        try cli.activate(p, keychain: kc, folder: folder, fingerprint: second)
+        #expect(throws: (any Error).self) {
+            try cli.removeReviewed(folder, fingerprint: second, keychain: kc, toTrash: false) { loggedOut = true }
+        }
+        #expect(!loggedOut)
+        #expect(cli.active(.codex).path == p.path)
+        try cli.setActive(cli.defaultProfile(.codex))
+        #expect(throws: (any Error).self) {
+            try cli.removeReviewed(folder, fingerprint: second, keychain: kc, toTrash: false) {
+                box.write(p.path + "/auth.json", box.json(["OPENAI_API_KEY": "third"]))
+            }
+        }
+        #expect(cli.cleanupIdentity(p) == folder)
+        let third = try #require(cli.credentialFingerprint(p, keychain: kc))
+        #expect(throws: (any Error).self) {
+            try cli.removeReviewed(folder, fingerprint: third, keychain: kc, toTrash: false) {
+                box.write(p.path + "/auth.json", "{")
+            }
+        }
+        #expect(cli.cleanupIdentity(p) == folder)
+        box.write(p.path + "/auth.json", box.json(["OPENAI_API_KEY": "third"]))
+        try cli.removeReviewed(folder, fingerprint: third, keychain: kc, toTrash: false) {
+            try? FileManager.default.removeItem(atPath: p.path + "/auth.json")
+        }
+        #expect(cli.cleanupIdentity(p) == nil)
+    }
+
+    @Test func storageEstimateExcludesLinkedHistoryAndReusedNames() throws {
+        let box = CLIBox(), cli = CLIProfiles(env: box.env)
+        let p = try cli.add(.codex, name: "size", sharing: .none)
+        let identity = try #require(cli.cleanupIdentity(p))
+        let initial = try #require(cli.privateFileBytes(identity))
+        let shared = box.env.home + "/shared"
+        box.write(shared + "/history", "not private")
+        try FileManager.default.createSymbolicLink(atPath: p.path + "/linked", withDestinationPath: shared)
+        try FileManager.default.linkItem(atPath: shared + "/history", toPath: p.path + "/copy")
+        box.write(p.path + "/.nested/history", "12345")
+        #expect(cli.privateFileBytes(identity) == initial + 5)
+        try FileManager.default.moveItem(atPath: p.path, toPath: p.path + "-old")
+        _ = try cli.add(.codex, name: "size")
+        #expect(cli.privateFileBytes(identity) == nil)
+    }
+
     @Test func archiveSurvivesReloadButDoesNotFollowAReusedFolder() throws {
         let box = CLIBox(), cli = CLIProfiles(env: box.env)
         let p = try cli.add(.codex, name: "work")
