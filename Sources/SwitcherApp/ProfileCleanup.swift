@@ -133,33 +133,60 @@ struct ProfileCleanup: View {
                 Text(L.t("Switcher forgets saved desktop sign-ins. Close terminals using selected profiles first. CLI folders and private history move to Trash. Shared files and online accounts stay intact.", "Switcher 会清除桌面账号的已保存登录信息。请先关闭使用所选配置的终端，配置文件夹和独立历史会移到废纸篓。共享文件和线上账号不受影响。"))
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text(L.t("Manage accounts", "整理账号")).font(.title2.bold())
-                Picker("", selection: $filter) {
+                HStack(spacing: 8) {
+                    Text(L.t("Manage accounts", "整理账号")).font(.title2.bold())
+                    Text("\(rows.count)").monospacedDigit().foregroundStyle(.secondary)
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField(L.t("Account or app", "搜索账号或应用"), text: $query).textFieldStyle(.plain)
+                        if !query.isEmpty {
+                            Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                                .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel(L.t("Clear search", "清除搜索"))
+                        }
+                    }
+                    .padding(.horizontal, 9).frame(width: 208, height: 28)
+                    .background(Fill.card, in: RoundedRectangle(cornerRadius: Metrics.radius))
+                }
+                Picker(L.t("Filter accounts", "筛选账号"), selection: $filter) {
                     Text(L.t("Unarchived", "未归档")).tag(Filter.all)
                     Text(L.t("Needs sign-in", "需要登录")).tag(Filter.missing)
-                    Text(L.t("Possibly expired", "可能过期")).tag(Filter.expired)
+                    Text(L.t("May be expired", "可能过期")).tag(Filter.expired)
                     Text(L.t("Duplicate CLI", "重复终端账号")).tag(Filter.duplicates)
                     Text(L.t("Archived · \(archivedCount)", "已归档 · \(archivedCount)")).tag(Filter.archived)
                 }
-                .pickerStyle(.segmented).labelsHidden()
+                .pickerStyle(.segmented).labelsHidden().frame(maxWidth: .infinity)
                 .onChange(of: filter) { selected.removeAll(); query = "" }
-                TextField(L.t("Search by account or app", "搜索账号或应用"), text: $query).textFieldStyle(.roundedBorder)
-                Text(restoring ? L.t("Restore to the menu without changing sign-in. This cannot undo removal.", "恢复到菜单，不改变登录状态。已移除的账号无法在这里恢复。") :
-                    L.t("Archive hides profiles from the menu and Next Account. Sign-ins, history and CLI access stay intact.", "归档后，菜单和“下一个账号”会跳过这些账号。登录信息、历史记录和命令行访问保留。"))
-                    .foregroundStyle(.secondary).font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
             }
-            if !rows.isEmpty {
-                ScrollView { list(rows) }.frame(height: min(310, CGFloat(rows.count) * 52))
-                    .background(.background, in: RoundedRectangle(cornerRadius: 9))
-            } else if !review {
-                Text(L.t("No matching accounts", "没有符合条件的账号"))
-                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 88)
+            Group {
+                if !rows.isEmpty {
+                    ScrollView { list(rows) }.scrollBounceBehavior(.basedOnSize)
+                        .id(review)
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: review ? "checkmark.circle" : (restoring && query.isEmpty ? "archivebox" : "magnifyingglass"))
+                            .font(.system(size: 28)).foregroundStyle(review ? Color.green : .secondary)
+                        Text(review ? L.t("Removal complete", "移除完成") : (restoring && query.isEmpty ? L.t("No archived accounts", "还没有归档账号") : L.t("No matching accounts", "没有符合条件的账号")))
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Fill.track, lineWidth: 0.5).allowsHitTesting(false) }
+            if !review {
+                Label(restoring ? L.t("Restore returns accounts to the menu. It can’t undo removal.", "恢复后账号会重新出现在菜单中。已移除的账号无法恢复。") :
+                    L.t("Archive skips these accounts in the menu and Next Account. Sign-ins, history and CLI access stay intact.", "归档后，菜单和“下一个账号”会跳过这些账号。登录信息、历史和命令行访问保留。"), systemImage: restoring ? "arrow.uturn.backward" : "archivebox")
+                    .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
             HStack {
                 if !review {
                     Text(L.t("\(selected.count) selected", "已选 \(selected.count) 个")).foregroundStyle(.secondary)
-                    Button(L.t("Clear", "清空选择")) { selected.removeAll() }.buttonStyle(.link).disabled(selected.isEmpty)
+                    if !selected.isEmpty {
+                        Button(L.t("Clear", "清空选择")) { selected.removeAll() }.buttonStyle(.link)
+                    }
                 }
                 Spacer()
                 if failures != nil {
@@ -176,7 +203,7 @@ struct ProfileCleanup: View {
                 } else {
                     Button(L.t("Cancel", "取消")) { dismiss() }.keyboardShortcut(.cancelAction)
                     if !restoring {
-                        Button(L.t("Remove…", "移除…")) { review = true }
+                        Button { review = true } label: { Label(L.t("Remove…", "移除…"), systemImage: "trash") }
                             .disabled(selected.isEmpty || !selected.values.allSatisfy(\.canRemove))
                             .help(L.t("Remove signed-in CLI accounts individually.", "已登录的终端账号请在账号页单独移除。"))
                     }
@@ -186,30 +213,46 @@ struct ProfileCleanup: View {
                         query = ""
                     }.buttonStyle(SoftButtonStyle(kind: .tinted, compact: true)).disabled(selected.isEmpty || model.isBusy)
                 }
-            }
+            }.frame(height: Metrics.control)
         }
-        .padding(20).frame(width: 520).interactiveDismissDisabled(running)
+        .padding(Metrics.settingsPad).frame(width: Metrics.settingsWidth, height: 520).interactiveDismissDisabled(running)
         .onChange(of: model.hideEmails) { query = "" }
     }
 
     private func list(_ rows: [CleanupItem]) -> some View {
-        VStack(spacing: 0) {
+        LazyVStack(spacing: 0) {
             ForEach(rows) { item in
                 let label = model.cleanupLabel(item)
-                HStack(spacing: 10) {
-                    if !review {
-                        Toggle(label.title, isOn: Binding(get: { selected[item.id] != nil }, set: { selected[item.id] = $0 ? item : nil }))
-                            .labelsHidden().toggleStyle(.checkbox).disabled(filter != .archived && item.protected && selected[item.id] == nil)
-                    }
+                let checked = selected[item.id] != nil
+                let locked = filter != .archived && item.protected
+                let content = HStack(spacing: 10) {
+                    Avatar(label: label.title, seed: item.id)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(label.title).fontWeight(.medium)
                         Text(label.detail).font(.caption).foregroundStyle(.secondary)
-                    }.lineLimit(1).help("\(label.title) · \(label.detail)")
+                    }.lineLimit(1).truncationMode(.middle).help("\(label.title) · \(label.detail)")
                     Spacer(minLength: 4)
-                    if item.protected && filter != .archived { Image(systemName: "lock.fill").foregroundStyle(.secondary).font(.caption) }
-                    Text(item.status).font(.callout).foregroundStyle(item.needsLogin && !item.protected ? Color.orange : .secondary)
-                }.padding(.horizontal, 12).frame(height: 51)
-                if item.id != rows.last?.id { Divider().padding(.leading, 12) }
+                    Text(item.status).font(.callout).foregroundStyle(item.needsLogin && !locked ? Color.orange : .secondary).fixedSize()
+                }.frame(height: 51).contentShape(Rectangle())
+                Group {
+                    if review {
+                        content
+                    } else if locked && !checked {
+                        HStack(spacing: 10) {
+                            Image(systemName: "lock.fill").frame(width: 16).foregroundStyle(.secondary)
+                            content
+                        }
+                    } else {
+                        Toggle(isOn: Binding(get: { selected[item.id] != nil }, set: { selected[item.id] = $0 ? item : nil })) {
+                            content.padding(.leading, 5).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
+                        }.toggleStyle(.checkbox)
+                    }
+                }
+                .padding(.horizontal, Metrics.cardPad)
+                .background(checked && !review ? Fill.tint : .clear)
+                .overlay(alignment: .bottom) {
+                    if item.id != rows.last?.id { Divider().padding(.leading, review ? 50 : 74) }
+                }
             }
         }
     }

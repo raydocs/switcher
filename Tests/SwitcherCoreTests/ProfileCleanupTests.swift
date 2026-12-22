@@ -50,6 +50,22 @@ import Testing
         #expect(box.claudeOwner() == GRACE)
     }
 
+    @Test(arguments: CLIKind.allCases) func singleRemovalRejectsReplacementDuringLogout(_ kind: CLIKind) throws {
+        let box = CLIBox(), cli = CLIProfiles(env: box.env)
+        let profile = try cli.add(kind, name: "work")
+        let original = try #require(cli.cleanupIdentity(profile))
+        try FileManager.default.moveItem(atPath: profile.path, toPath: profile.path + "-previous")
+        let replacement = try cli.add(kind, name: "work")
+        let fresh = try #require(cli.cleanupIdentity(replacement))
+        try cli.setActive(replacement)
+        #expect(throws: (any Error).self) { try cli.remove(profile, toTrash: false, expected: original) }
+        #expect(cli.active(kind) == replacement)
+        try #require(cli.cleanupIdentity(replacement) == fresh)
+        try cli.remove(replacement, toTrash: false, expected: fresh)
+        #expect(cli.active(kind).isDefault)
+        #expect(cli.cleanupIdentity(replacement) == nil)
+    }
+
     @Test func loginInProgressProtectsFolderBeforeAndAfterPromotion() throws {
         let box = CLIBox(), kc = MemoryCLIKeychain()
         let cli = CLIProfiles(env: box.env)

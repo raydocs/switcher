@@ -170,14 +170,14 @@ struct AccountRowView: View {
         .disabled(!switchable)
         .focused($focused)
         .focusEffectDisabled()
-        .onHover { hovering = $0 }
         .overlay(alignment: .topTrailing) {
-            if (hovering || forcedHover) && !model.isBusy {
-                moreMenu
-                    .padding(.trailing, Metrics.rowH)
-                    .padding(.top, Metrics.rowV)
-            }
+            moreMenu
+                .padding(.trailing, Metrics.rowH)
+                .padding(.top, Metrics.rowV)
+                .opacity((hovering || forcedHover) && !model.isBusy ? 1 : 0)
+                .allowsHitTesting(!model.isBusy && (hovering || forcedHover))
         }
+        .onHover { hovering = $0 }
         .contextMenu { if !model.isBusy { menuItems } }
         .help(switchable ? L.t("Switch \(app) to \(display.title)", "将 \(app) 切换到 \(display.title)") : "")
         .accessibilityLabel(display.title)
@@ -358,21 +358,44 @@ struct AccountRowView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            HStack(spacing: 6) {
-                Spacer()
-                Button(L.t("Cancel", "取消")) { removing = nil }
-                    .buttonStyle(SoftButtonStyle(compact: true))
-                    .keyboardShortcut(.cancelAction)
-                Button(L.t("Remove", "移除")) {
-                    model.remove(provider, row.id)
-                    removing = nil
-                }
-                .buttonStyle(SoftButtonStyle(kind: .destructive, compact: true))
+            RemovalActions(removing: $removing, key: row.id, allowed: !row.isCurrent && !model.isBusy) {
+                model.remove(provider, row, completion: $0)
             }
         }
         .padding(.horizontal, Metrics.rowH)
         .padding(.vertical, Metrics.rowV)
         .background(Fill.card, in: RoundedRectangle(cornerRadius: Metrics.radius, style: .continuous))
+    }
+}
+
+struct RemovalActions: View {
+    @Binding var removing: String?
+    let key: String
+    let allowed: Bool
+    let remove: (@escaping @MainActor () -> Void) -> Void
+    @State private var running = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Spacer()
+            if running {
+                ProgressView().controlSize(.small)
+                Text(L.t("Removing…", "正在移除…")).foregroundStyle(.secondary)
+            } else {
+                Button(L.t("Cancel", "取消")) { removing = nil }
+                    .buttonStyle(SoftButtonStyle(compact: true))
+                    .keyboardShortcut(.cancelAction)
+                Button(L.t("Remove", "移除")) {
+                    running = true
+                    remove {
+                        running = false
+                        if removing == key { removing = nil }
+                    }
+                }
+                .buttonStyle(SoftButtonStyle(kind: .destructive, compact: true))
+                .disabled(!allowed)
+            }
+        }.frame(height: Metrics.controlCompact)
     }
 }
 
