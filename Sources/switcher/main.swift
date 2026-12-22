@@ -47,6 +47,8 @@ switcher cli: Claude Code and Codex accounts, chosen per new terminal session.
   switcher cli [list] [--json]         every profile, who it is signed in as, and which is active
   switcher cli use <cli> [<who>]       new claude/codex processes use this account (or the next)
   switcher cli add [<cli>] [<name>]    add an account: sign in in the browser, then offer to switch
+                                       --share all|tools|none (new profiles only; default: all)
+                                       tools: reusable tools only, without settings or history
                                        (--no-login: only the folder; --use: switch without asking)
   switcher cli login <cli> [<who>]     sign an account in again (default: the active one)
   switcher cli remove <cli> <who> [--yes]
@@ -128,6 +130,9 @@ func runCLI(_ args: [String]) -> Never {
     let profiles = CLIProfiles(env: env)
     var args = args
     let sub = args.isEmpty ? "list" : args.removeFirst()
+    if sub != "add", sub != "exec", args.contains(where: { $0 == "--share" || $0.hasPrefix("--share=") }) {
+        fail("--share is only for new profiles: switcher cli add <cli> <name> --share all|tools|none")
+    }
 
     func cli(_ s: String?) -> CLIKind {
         guard let k = CLICommands.kind(s) else { fail("say which CLI: claude or codex (cc / co)") }
@@ -163,8 +168,24 @@ func runCLI(_ args: [String]) -> Never {
             }
         case "add":
             let tty = isatty(0) == 1 && isatty(1) == 1
-            let flags = Set(args.filter { $0.hasPrefix("--") })
-            var rest = args.filter { !$0.hasPrefix("--") }
+            var rest: [String] = []
+            var flags = Set<String>()
+            var sharing: CLIProfiles.Sharing?
+            var input = args.makeIterator()
+            while let arg = input.next() {
+                switch arg {
+                case "--share":
+                    guard sharing == nil, let value = input.next(), let mode = CLIProfiles.Sharing(rawValue: value) else {
+                        fail("specify --share once with all, tools or none")
+                    }
+                    sharing = mode
+                case "--no-login", "--use": flags.insert(arg)
+                default:
+                    guard !arg.hasPrefix("-") else { fail("unknown option: \(arg)") }
+                    rest.append(arg)
+                }
+            }
+            guard rest.count <= 2 else { fail("expected a CLI and one profile name") }
             let kind: CLIKind
             if let k = CLICommands.kind(rest.first) {
                 kind = k
@@ -179,6 +200,7 @@ func runCLI(_ args: [String]) -> Never {
             let name = rest.first ?? profiles.suggestedName(kind)
             // An account that exists but is not signed in is signed in, not added again.
             if let existing = profiles.list(kind).first(where: { $0.name.lowercased() == name.lowercased() }) {
+                guard sharing == nil else { fail("--share is only for new profiles; \(existing.name) already exists") }
                 guard profiles.signIn(existing, keychain: LiveCLIKeychain()).state == .signedOut else {
                     let email = profiles.identity(existing)?.email
                     fail("\(existing.name) is already signed in\(email.map { " as \($0)" } ?? ""); `switcher cli add \(kind.command)` adds another")
@@ -186,7 +208,7 @@ func runCLI(_ args: [String]) -> Never {
                 guard tty, !flags.contains("--no-login") else { print("Sign it in with:\n  \(kind.loginCommand(existing))"); exit(0) }
                 signIn(existing, env: env, profiles: profiles, createdNow: false, offerToUse: true, useWithoutAsking: flags.contains("--use"))
             }
-            let p = try profiles.add(kind, name: name)
+            let p = try profiles.add(kind, name: name, sharing: sharing ?? .all)
             guard tty, !flags.contains("--no-login") else {
                 print("Created \(p.path)")
                 print("Sign it in with:\n  \(kind.loginCommand(p))")
@@ -218,13 +240,14 @@ func runCLI(_ args: [String]) -> Never {
             try profiles.remove(p)
             print("Removed \(label). New \(kind.command) sessions use \(profiles.active(kind).name).")
         case "link":
+            guard args.count <= 1 else { fail("usage: switcher cli link [<cli>]") }
             let kinds = args.isEmpty ? CLIKind.allCases : [cli(args.first)]
             var any = false
             for kind in kinds {
                 for p in profiles.list(kind) where !p.isDefault {
                     any = true
                     let made = try profiles.applyLinks(p)
-                    print("\(kind.command) \(p.name): \(made.isEmpty ? "already linked" : "linked " + made.joined(separator: ", "))")
+                    print("\(kind.command) \(p.name): \(made.isEmpty ? "nothing to link" : "linked " + made.joined(separator: ", "))")
                 }
             }
             if !any { print("No profiles yet: `switcher cli add <cli>`.") }
@@ -342,11 +365,11 @@ func runCLIUsage(_ args: [String]) async -> Never {
     exit(0)
 }
 
-let board = Switchboard()
 var args = Array(CommandLine.arguments.dropFirst())
 let command = args.isEmpty ? "list" : args.removeFirst()
 if command == "cli", args.first == "usage" { await runCLIUsage(Array(args.dropFirst())) }
 if command == "cli" { runCLI(args) }
+let board = Switchboard()
 
 func who(_ p: ProviderID, _ q: String?) -> Slot {
     guard let q else { fail("say which account") }

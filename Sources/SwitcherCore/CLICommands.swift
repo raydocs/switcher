@@ -84,10 +84,12 @@ public enum CLICommands {
         public var signInGoodUntil: Date?
         /// Set when the account is not signed in.
         public var loginCommand: String?
+        public var sharing: String?
 
         /// One line for the terminal.
         public func line() -> String {
             var parts = ["\(active ? "●" : " ") \(number). \(name)"]
+            if let sharing { parts.append("share: \(sharing)") }
             if let email { parts.append(email) }
             if let plan { parts.append("(\(plan))") }
             switch signIn {
@@ -134,7 +136,8 @@ public enum CLICommands {
                 return ListEntry(number: i + 1, name: p.name, path: p.path, isDefault: p.isDefault, active: p.path == active.path,
                                  email: id?.email, organization: id?.organization, plan: plan,
                                  signIn: signIn, signInMode: mode, signInGoodUntil: s.state == .signedIn ? s.refreshExpiresAt : nil,
-                                 loginCommand: s.state == .signedOut ? kind.loginCommand(p) : nil)
+                                 loginCommand: s.state == .signedOut ? kind.loginCommand(p) : nil,
+                                 sharing: p.isDefault ? nil : ((try? profiles.sharing(p).rawValue) ?? "unknown"))
             }
             return ListGroup(cli: kind.command, name: kind.displayName, shimInstalled: CLIShim.isShim(profiles.env.shim(kind)), profiles: entries)
         }
