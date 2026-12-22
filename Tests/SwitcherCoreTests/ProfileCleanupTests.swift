@@ -3,6 +3,22 @@ import Testing
 @testable import SwitcherCore
 
 @Suite struct ProfileCleanupTests {
+    @Test func archiveSurvivesReloadButDoesNotFollowAReusedFolder() throws {
+        let box = CLIBox(), cli = CLIProfiles(env: box.env)
+        let p = try cli.add(.codex, name: "work")
+        let id = try #require(cli.cleanupIdentity(p))
+        var archive = ProfileArchive()
+        archive.set(id.archiveKey, archived: true)
+        let restored = ProfileArchive(keys: archive.keys)
+        #expect(restored.contains(id.archiveKey))
+        #expect(!restored.contains(id.archiveKey, current: true))
+        try FileManager.default.moveItem(atPath: p.path, toPath: p.path + "-saved")
+        let fresh = try #require(cli.cleanupIdentity(cli.add(.codex, name: "work")))
+        #expect(!restored.contains(fresh.archiveKey))
+        archive.set(id.archiveKey, archived: false)
+        #expect(archive.keys.isEmpty)
+    }
+
     @Test func desktopRechecksSelectionUnderSwitchLock() throws {
         let box = Sandbox()
         let board = Switchboard(env: box.env,
@@ -14,6 +30,13 @@ import Testing
         let rows = try #require(board.board().first { $0.provider == .claude }).rows
         let saved = try #require(rows.first { $0.id == ADA })
         let current = try #require(rows.first { $0.id == GRACE })
+        var archive = ProfileArchive()
+        let key = saved.slot.archiveKey(.claude)
+        archive.set(key, archived: true)
+        #expect(!archive.keys.joined().contains(ADA))
+        #expect(!archive.contains(saved.slot.archiveKey(.antigravity)))
+        #expect(board.nextAccount(.claude, excluding: archive) == nil)
+        #expect(board.nextAccount(.claude)?.account == ADA)
         var stale = saved
         stale.setAsideAt = nil
         #expect(throws: (any Error).self) { try board.remove(.claude, account: ADA, expected: stale) }

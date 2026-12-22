@@ -69,6 +69,10 @@ extension CLIProfiles {
         fileprivate let device: dev_t
         fileprivate let inode: ino_t
         fileprivate let birth: Date
+
+        public var archiveKey: String {
+            ProfileArchive.key("cli/\(profile.id)/\(inode)/\(birth.timeIntervalSinceReferenceDate.bitPattern)")
+        }
     }
 
     public func cleanupIdentity(_ p: CLIProfile) -> CleanupIdentity? {

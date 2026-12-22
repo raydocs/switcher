@@ -184,7 +184,16 @@ final class AppModel {
     static let selectedTabKey = "selectedMenuTab"
     static let hiddenToolsKey = "hiddenTools"
 
-    private(set) var boards: [AppBoard] = []
+    private(set) var archive = ProfileArchive()
+    private(set) var allBoards: [AppBoard] = []
+    var boards: [AppBoard] {
+        guard !archive.keys.isEmpty else { return allBoards }
+        return allBoards.map { board in
+            var visible = board
+            visible.rows.removeAll { archive.contains($0.slot.archiveKey(board.provider), current: $0.isCurrent) }
+            return visible
+        }
+    }
     /// Parallel Antigravity sandboxes (independent App windows & concurrent `agy` CLI profiles).
     private(set) var sandboxes: [AntigravitySandbox] = []
     /// Names of sandboxes currently launching, stopping, or healing.
@@ -192,7 +201,17 @@ final class AppModel {
     private(set) var job: SwitchJob?
     private(set) var ccSame: CCSameImport.Found?
     /// Claude Code, Codex and Antigravity CLI in the terminal: their accounts, apart from the desktop apps.
-    private(set) var cliBoards: [CLIBoard] = []
+    private(set) var allCLIBoards: [CLIBoard] = []
+    var cliBoards: [CLIBoard] {
+        guard !archive.keys.isEmpty else { return allCLIBoards }
+        return allCLIBoards.map { board in
+            var visible = board
+            visible.rows.removeAll { archive.contains($0.archiveKey, current: $0.isActive) }
+            for i in visible.rows.indices { visible.rows[i].isBest = false }
+            visible.rows = CLIBoard.markingBest(visible.rows)
+            return visible
+        }
+    }
     /// The CLIs whose usage is being read, and the accounts whose sign-in is being renewed or removed.
     private(set) var cliReading: Set<CLIKind> = []
     private(set) var cliRenewing: Set<String> = []
@@ -354,7 +373,7 @@ final class AppModel {
         let env = Env(home: home)
         self.cli = CLIProfiles(env: CLIEnv(home: home.path))
         self.cliKeychain = MemoryCLIKeychain()
-        self.cliBoards = cliBoards
+        self.allCLIBoards = cliBoards
         self.cliJustInstalled = cliJustInstalled
         self.board = Switchboard(
             env: env,
@@ -362,7 +381,7 @@ final class AppModel {
             antigravity: .antigravity(env: env, app: FakeApp(), keychain: MemorySecrets()),
             sandboxes: AntigravitySandboxes(env: env, processControl: FakeSandboxProcessControl())
         )
-        self.boards = boards
+        self.allBoards = boards
         self.sandboxes = sandboxes
         self.ccSame = ccSame
         self.job = job
@@ -388,6 +407,7 @@ final class AppModel {
         self.cliKeychain = LiveCLIKeychain()
         self.language = L10n.language
         let defaults = UserDefaults.standard
+        self.archive = ProfileArchive(keys: Set(defaults.stringArray(forKey: "archivedProfiles") ?? []))
         self.hideEmails = defaults.bool(forKey: Self.hideEmailsKey)
         if let raw = defaults.string(forKey: QuotaDisplayMode.settingKey),
            let mode = QuotaDisplayMode(rawValue: raw) {
@@ -484,7 +504,8 @@ final class AppModel {
 
     private func backgroundUsageCheck() {
         if isPreview || screensAsleep || cliBoards.isEmpty { return }
-        let cli = self.cli, boards = cliBoards, attempts = cliAttempt, failures = cliFailures
+        let cli = self.cli, boards = allCLIBoards, attempts = cliAttempt, failures = cliFailures
+        let visibleIDs = Set(cliBoards.flatMap(\.rows).map(\.id))
         let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         DispatchQueue.global(qos: .utility).async {
             let now = Date()
@@ -497,10 +518,13 @@ final class AppModel {
                 let activity = CLIUsage.lastActivity(b.kind, env: cli.env, now: now)
                 let switchedAt = CLIUsage.pointerChangedAt(b.kind, env: cli.env)
                 let byName = Dictionary(b.rows.map { ($0.name, $0) }) { a, _ in a }
-                if listed.map(\.name) != b.rows.map(\.name) { needsBoardRefresh = true }
+                if listed.map(\.name) != b.rows.map(\.name) || listed.first(where: { $0.path == activePath })?.name != b.active?.name {
+                    needsBoardRefresh = true
+                }
                 var activeStatus: CLIHeadroom.Status = .unknown
-                let states = listed.map { p -> CLIRefreshState in
+                let states = listed.compactMap { p -> CLIRefreshState? in
                     let isActive = p.path == activePath
+                    guard isActive || visibleIDs.contains(p.id) else { return nil }
                     let known = byName[p.name]
                     let signedIn: Bool
                     if p.kind == .codex || (p.kind == .agy && !p.isDefault) {
@@ -690,7 +714,7 @@ final class AppModel {
             let crossed = board.antigravityUsage.crossedReset(now: now)
             Task { @MainActor in
                 // Assign only what changed, so a quiet 15-second tick redraws nothing.
-                if self.boards != boards { self.boards = boards }
+                if self.allBoards != boards { self.allBoards = boards }
                 if self.sandboxes != sandboxes { self.sandboxes = sandboxes }
                 if self.ccSame != found { self.ccSame = found }
                 self.refreshQuotasIfDue(crossedResetAt: crossed)
@@ -740,7 +764,7 @@ final class AppModel {
             await MainActor.run {
                 self.readingQuotas = false
                 self.quotasReadAt = Date()
-                if self.boards != result.boards { self.boards = result.boards }
+                if self.allBoards != result.boards { self.allBoards = result.boards }
                 self.setCLI(result.cliBoards, seq: result.seq)
             }
         }
@@ -754,12 +778,12 @@ final class AppModel {
 
     func next(_ p: ProviderID) {
         guard job == nil, !isPreview else { return }
-        let board = self.board
+        let board = self.board, archive = self.archive
         // Reading who is signed in asks the keychain: keep it off the main thread.
         queue.async {
-            let slot = board.nextAccount(p)
+            let slot = board.nextAccount(p, excluding: archive)
             Task { @MainActor in
-                guard let slot else {
+                guard let slot, !self.archive.contains(slot.archiveKey(p)) else {
                     self.banner = Banner(kind: .info, text: L.noOtherAccount(p.displayName))
                     return
                 }
@@ -910,7 +934,7 @@ final class AppModel {
                 boards[b].rows[r].quotaError = cliQuotaErrors[id]
             }
         }
-        if cliBoards != boards { cliBoards = boards }
+        if allCLIBoards != boards { allCLIBoards = boards }
         evaluateAlerts()
     }
 
@@ -1083,7 +1107,7 @@ final class AppModel {
                     }
                 }
                 let candidate = original[e.path].flatMap { identity in
-                    signIn == .out && cli.cleanupIdentity(identity.profile) == identity ? identity : nil
+                    cli.cleanupIdentity(identity.profile) == identity ? identity : nil
                 }
                 return CLIRow(kind: kind, number: e.number, name: e.name, alias: e.alias, isDefault: e.isDefault, isActive: e.active,
                               email: e.email, plan: e.plan ?? info?.quota?.plan, signIn: signIn,
@@ -1890,8 +1914,8 @@ final class AppModel {
                     }
                 }
                 self.cliReading.remove(kind)
-                if let desktopBoards = finished.desktopBoards, self.boards != desktopBoards {
-                    self.boards = desktopBoards
+                if let desktopBoards = finished.desktopBoards, self.allBoards != desktopBoards {
+                    self.allBoards = desktopBoards
                 }
                 self.setCLI(finished.boards, seq: finished.seq)
                 if let pending = self.cliPendingQuota.removeValue(forKey: kind) {
@@ -2244,11 +2268,21 @@ final class AppModel {
     }
 
     func reorder(_ p: ProviderID, _ account: String, toIndex: Int) {
-        edit { try Roster.edit($0.env) { try $0.reorder(p, account, toIndex: toIndex) } }
+        guard let rows = board(p)?.rows, rows.indices.contains(toIndex),
+              let fullIndex = allBoards.first(where: { $0.provider == p })?.rows.firstIndex(where: { $0.id == rows[toIndex].id }) else { return }
+        edit { try Roster.edit($0.env) { try $0.reorder(p, account, toIndex: fullIndex) } }
     }
 
     func remove(_ p: ProviderID, _ account: String) {
         edit { try $0.remove(p, account: account) }
+    }
+
+    func setArchived(_ items: [CleanupItem], archived: Bool) {
+        let available = Set(cleanupItems.filter { !archived || !$0.protected }.map(\.archiveKey))
+        for key in items.map(\.archiveKey) where available.contains(key) {
+            archive.set(key, archived: archived)
+        }
+        if !isPreview { UserDefaults.standard.set(archive.keys.sorted(), forKey: "archivedProfiles") }
     }
 
     func cleanUp(_ items: [CleanupItem], completion: @escaping @MainActor ([CleanupItem]) -> Void) {

@@ -12,6 +12,24 @@ struct CleanupItem: Identifiable {
     let status: String
     let needsLogin: Bool
     let protected: Bool
+    var duplicate = false
+
+    var archiveKey: String {
+        switch target {
+        case let .desktop(provider, row): row.slot.archiveKey(provider)
+        case let .terminal(row): row.archiveKey
+        }
+    }
+
+    var canRemove: Bool {
+        if case .terminal(let row) = target { return !protected && row.signIn == .out }
+        return !protected
+    }
+
+    var possiblyExpired: Bool {
+        if case .desktop(_, let row) = target { return !row.isCurrent && row.canSwitch && row.probablyExpired }
+        return false
+    }
 }
 
 extension AppModel {
@@ -25,7 +43,7 @@ extension AppModel {
 
     var cleanupItems: [CleanupItem] {
         var result = [CleanupItem]()
-        for board in boards {
+        for board in allBoards {
             for row in board.rows {
                 let missing = !row.isCurrent && !row.canSwitch
                 let status = if row.isCurrent { L.t("Current", "当前使用") }
@@ -40,7 +58,10 @@ extension AppModel {
                     status: status, needsLogin: missing, protected: board.interrupted || row.isCurrent))
             }
         }
-        for board in cliBoards where !board.isAbsent {
+        for board in allCLIBoards where !board.isAbsent {
+            let counts = Dictionary(grouping: board.rows.filter {
+                !archive.contains($0.archiveKey)
+            }.compactMap(\.accountKey).filter { !$0.isEmpty }, by: { $0 })
             for row in board.rows {
                 let unavailable = row.cleanupIdentity == nil && !isPreview
                 let busy = cliStarting.contains(row.kind) || cliReading.contains(row.kind) || isCLIProfileBusy(row.kind, name: row.name)
@@ -48,10 +69,13 @@ extension AppModel {
                     else if row.isDefault { L.t("Default", "默认账号") }
                     else if busy { L.t("Busy", "处理中") }
                     else if row.signIn == .out && !unavailable { L.t("Needs sign-in", "需要登录") }
-                    else { L.t("Remove individually", "请单独移除") }
+                    else if unavailable { L.t("Refresh needed", "等待刷新") }
+                    else if archive.contains(row.archiveKey) { L.t("Archived", "已归档") }
+                    else { L.t("Archive only", "仅可归档") }
                 let app = "\(row.kind.displayName) · #\(row.number)"
                 result.append(CleanupItem(id: "cli/\(row.id)", target: .terminal(row), app: app, status: status,
-                    needsLogin: row.signIn == .out, protected: row.isActive || row.isDefault || busy || unavailable || row.signIn != .out))
+                    needsLogin: row.signIn == .out, protected: row.isActive || row.isDefault || busy || unavailable,
+                    duplicate: (counts[row.accountKey ?? ""]?.count ?? 0) > 1))
             }
         }
         return result
@@ -62,7 +86,8 @@ struct ProfileCleanup: View {
     let model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
-    @State private var missingOnly = false
+    private enum Filter { case all, missing, expired, duplicates, archived }
+    @State private var filter = Filter.all
     @State private var selected: [String: CleanupItem] = [:]
     @State private var review = false
     @State private var running = false
@@ -77,17 +102,25 @@ struct ProfileCleanup: View {
         }
     }
 
-    private var visible: [CleanupItem] {
+    private func visible(_ items: [CleanupItem]) -> [CleanupItem] {
         if let failures { return failures }
         if review { return selected.values.sorted { $0.app.localizedStandardCompare($1.app) == .orderedAscending } }
-        return model.cleanupItems.filter { item in
+        return items.filter { item in
+            guard model.archive.contains(item.archiveKey) == (filter == .archived) else { return false }
+            switch filter {
+            case .missing where !item.needsLogin, .expired where !item.possiblyExpired, .duplicates where !item.duplicate: return false
+            default: break
+            }
             let label = model.cleanupLabel(item)
-            return (!missingOnly || item.needsLogin) && (query.isEmpty || "\(label.title) \(label.detail)".localizedCaseInsensitiveContains(query))
+            return query.isEmpty || "\(label.title) \(label.detail)".localizedCaseInsensitiveContains(query)
         }
     }
 
     var body: some View {
-        let rows = visible
+        let items = model.cleanupItems
+        let rows = visible(items)
+        let archivedCount = items.filter { model.archive.contains($0.archiveKey) }.count
+        let restoring = filter == .archived
         VStack(alignment: .leading, spacing: 12) {
             if let failures {
                 let count = selected.count - failures.count
@@ -101,13 +134,20 @@ struct ProfileCleanup: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text(L.t("Manage accounts", "整理账号")).font(.title2.bold())
-                HStack {
-                    TextField(L.t("Search by account or app", "搜索账号或应用"), text: $query)
-                        .textFieldStyle(.roundedBorder)
-                    Toggle(L.t("Needs sign-in", "只看需要登录"), isOn: $missingOnly).toggleStyle(.checkbox)
+                Picker("", selection: $filter) {
+                    Text(L.t("Unarchived", "未归档")).tag(Filter.all)
+                    Text(L.t("Needs sign-in", "需要登录")).tag(Filter.missing)
+                    Text(L.t("Possibly expired", "可能过期")).tag(Filter.expired)
+                    Text(L.t("Duplicate CLI", "重复终端账号")).tag(Filter.duplicates)
+                    Text(L.t("Archived · \(archivedCount)", "已归档 · \(archivedCount)")).tag(Filter.archived)
                 }
-                Text(L.t("Current and default accounts are protected. Remove signed-in CLI accounts individually.", "当前和默认账号受保护。已登录的终端账号请在账号页单独移除。"))
+                .pickerStyle(.segmented).labelsHidden()
+                .onChange(of: filter) { selected.removeAll(); query = "" }
+                TextField(L.t("Search by account or app", "搜索账号或应用"), text: $query).textFieldStyle(.roundedBorder)
+                Text(restoring ? L.t("Restore to the menu without changing sign-in. This cannot undo removal.", "恢复到菜单，不改变登录状态。已移除的账号无法在这里恢复。") :
+                    L.t("Archive hides profiles from the menu and Next Account. Sign-ins, history and CLI access stay intact.", "归档后，菜单和“下一个账号”会跳过这些账号。登录信息、历史记录和命令行访问保留。"))
                     .foregroundStyle(.secondary).font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if !rows.isEmpty {
                 ScrollView { list(rows) }.frame(height: min(310, CGFloat(rows.count) * 52))
@@ -135,7 +175,16 @@ struct ProfileCleanup: View {
                     }.buttonStyle(SoftButtonStyle(kind: .destructive, compact: true)).disabled(model.isBusy)
                 } else {
                     Button(L.t("Cancel", "取消")) { dismiss() }.keyboardShortcut(.cancelAction)
-                    Button(L.t("Review…", "核对清单…")) { review = true }.keyboardShortcut(.defaultAction).disabled(selected.isEmpty)
+                    if !restoring {
+                        Button(L.t("Remove…", "移除…")) { review = true }
+                            .disabled(selected.isEmpty || !selected.values.allSatisfy(\.canRemove))
+                            .help(L.t("Remove signed-in CLI accounts individually.", "已登录的终端账号请在账号页单独移除。"))
+                    }
+                    Button(restoring ? L.t("Restore", "恢复") : L.t("Archive", "归档")) {
+                        model.setArchived(Array(selected.values), archived: !restoring)
+                        selected.removeAll()
+                        query = ""
+                    }.buttonStyle(SoftButtonStyle(kind: .tinted, compact: true)).disabled(selected.isEmpty || model.isBusy)
                 }
             }
         }
@@ -150,14 +199,14 @@ struct ProfileCleanup: View {
                 HStack(spacing: 10) {
                     if !review {
                         Toggle(label.title, isOn: Binding(get: { selected[item.id] != nil }, set: { selected[item.id] = $0 ? item : nil }))
-                            .labelsHidden().toggleStyle(.checkbox).disabled(item.protected && selected[item.id] == nil)
+                            .labelsHidden().toggleStyle(.checkbox).disabled(filter != .archived && item.protected && selected[item.id] == nil)
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(label.title).fontWeight(.medium)
                         Text(label.detail).font(.caption).foregroundStyle(.secondary)
                     }.lineLimit(1).help("\(label.title) · \(label.detail)")
                     Spacer(minLength: 4)
-                    if item.protected { Image(systemName: "lock.fill").foregroundStyle(.secondary).font(.caption) }
+                    if item.protected && filter != .archived { Image(systemName: "lock.fill").foregroundStyle(.secondary).font(.caption) }
                     Text(item.status).font(.callout).foregroundStyle(item.needsLogin && !item.protected ? Color.orange : .secondary)
                 }.padding(.horizontal, 12).frame(height: 51)
                 if item.id != rows.last?.id { Divider().padding(.leading, 12) }

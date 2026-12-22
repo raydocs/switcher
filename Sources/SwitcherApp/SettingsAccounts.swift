@@ -28,7 +28,7 @@ struct AccountsSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Metrics.settingsGap) {
             HStack {
-                Text(L.t("Find and remove unused accounts", "查找并移除不用的账号"))
+                Text(L.t("Archive, restore or remove accounts", "归档、恢复或移除账号"))
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button { organizing = true } label: {

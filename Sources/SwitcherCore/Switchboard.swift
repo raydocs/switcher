@@ -183,10 +183,12 @@ public final class Switchboard {
     }
 
     /// Next Account: the next number after the one in use that has a sign-in set aside.
-    public func nextAccount(_ p: ProviderID) -> Slot? {
+    public func nextAccount(_ p: ProviderID, excluding archive: ProfileArchive = .init()) -> Slot? {
         let prov = provider(p)
         let current = prov.current()?.id
-        return noteSignedIn().next(p, after: current) { prov.vault.isSaved($0.account) }
+        return noteSignedIn().next(p, after: current) {
+            !archive.contains($0.archiveKey(p)) && prov.vault.isSaved($0.account)
+        }
     }
 
     /// Take an account off the list and forget its saved sign-in. Not the one in use: it would

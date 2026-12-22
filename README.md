@@ -33,7 +33,9 @@
   takes about two seconds.
 - **Next account.** One button moves to the next account in your list, skipping the ones you turned off.
 - **Clean up old profiles.** Open Settings → Accounts → Manage accounts. Search by name or app,
-  filter by Needs sign-in, then review all selections before removing them. A possibly expired login
+  or filter for missing sign-ins, possibly expired logins or duplicate accounts within one CLI.
+  Archive hides profiles from this Mac’s menu and Next Account, keeping sign-ins, history and CLI
+  access intact. Restore them under Archived. Removal is separate: review the list first. A possibly expired login
   is not a confirmed sign-out. Current and default accounts are protected. Desktop removal forgets
   the saved sign-in. Quit any terminals using a profile first: signed-out CLI folders go to Trash
   with their private history. Remove signed-in CLI accounts individually. Online accounts stay intact.

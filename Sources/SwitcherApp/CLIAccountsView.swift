@@ -53,6 +53,7 @@ struct CLIRow: Equatable, Identifiable {
     var crossedResetAt: Date? = nil
 
     var id: String { "\(kind.rawValue):\(name)" }
+    var archiveKey: String { cleanupIdentity?.archiveKey ?? "cli/\(id)" }
     /// The account in a sentence: its alias, email, or folder name.
     var label: String { alias ?? email ?? name }
     /// Under the email: the folder's name (the email is the title), or nothing when there is no email.
