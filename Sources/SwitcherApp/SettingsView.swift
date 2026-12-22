@@ -239,6 +239,7 @@ struct GeneralSettings: View {
     let model: AppModel
     private let staged: SettingsPage.Staged
     @State private var openAtLogin: Bool
+    @AppStorage("cliAutoOpenBrowser") private var cliAutoOpenBrowser = false
     @Environment(\.staticRender) private var staticRender
 
     init(model: AppModel, staged: SettingsPage.Staged = .init()) {
@@ -339,6 +340,13 @@ struct GeneralSettings: View {
                         cases: AppLanguage.allCases,
                         title: languageName
                     )
+                }
+                SettingRow(
+                    title: L.t("Auto-open browser for terminal sign-in", "终端账号登录时自动打开浏览器"),
+                    detail: L.t("When off, Switcher copies the sign-in link so you can paste it into any browser or profile.",
+                                "关闭时只复制登录链接，方便粘贴到任意浏览器或分身里完成授权。")
+                ) {
+                    SwitchControl(isOn: $cliAutoOpenBrowser, label: L.t("Auto-open browser for terminal sign-in", "终端账号登录时自动打开浏览器"))
                 }
             }
 

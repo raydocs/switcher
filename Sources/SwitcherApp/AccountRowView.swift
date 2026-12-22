@@ -73,7 +73,16 @@ struct AccountRowView: View {
         provider == .claude && !row.isCurrent && row.canSwitch && !row.probablyExpired && row.setAsideAt != nil
     }
     private var hasDetail: Bool {
-        display.subtitle != nil || row.quota != nil || matchingCLIQuota != nil || showSavedAge || !row.canSwitch || row.probablyExpired
+        display.subtitle != nil || row.quota != nil || matchingCLIQuota != nil || claudeResetSummary != nil || showSavedAge || !row.canSwitch || row.probablyExpired
+    }
+    private var claudeResetSummary: String? {
+        guard provider == .claude else { return nil }
+        let target = row.id.lowercased()
+        guard let cliRow = model.cliBoard(.claude)?.rows.first(where: { r in
+            r.signIn.isGood && r.accountKey?.split(separator: ":").first.map({ $0.lowercased() }) == target
+        }) else { return nil }
+        let resets = CLIUsage.activeResets(cliRow.quota, now: Date())
+        return L.cliResetSummary(passes: resets.passes, hasUnattributed: resets.hasUnattributedReset)
     }
 
     var body: some View {
@@ -112,6 +121,19 @@ struct AccountRowView: View {
                         AntigravityQuotaLines(quota: quota, mode: model.quotaDisplayMode)
                     } else if let cliQuota = matchingCLIQuota {
                         ClaudeCLIReferenceLine(quota: cliQuota, mode: model.quotaDisplayMode)
+                    }
+                    if let resetSummary = claudeResetSummary {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.counterclockwise.circle")
+                                .foregroundStyle(.secondary)
+                            Text(resetSummary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .help(L.t("Saved rate-limit reset. Run /limit-reset in Claude Code to use one.",
+                                  "攒下的限额重置券。在 Claude Code 里运行 /limit-reset 即可使用。"))
                     }
                     if !row.canSwitch && !row.isCurrent {
                         Note(symbol: "info.circle", text: L.t(

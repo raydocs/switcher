@@ -181,7 +181,7 @@ enum Snapshot {
         ]
         let antigravityRows = [
             s.antigravity(1, "ada@lovelace.dev", current: true, quota: s.quota(
-                plan: "Google AI Ultra Lite", gemini: (34, 12), claude: (78, 41), argon: 6, resetHours: 2.4, minutesAgo: 3)),
+                plan: "Google AI Ultra 5x", gemini: (34, 12), claude: (78, 41), argon: 6, resetHours: 2.4, minutesAgo: 3)),
             s.antigravity(2, "studio@lovelace.dev", alias: "studio", quota: s.quota(
                 plan: "Google AI Pro", gemini: (96, 58), claude: (100, 72), argon: 0, resetHours: 0.7, minutesAgo: 12,
                 problem: "The quota service answered 503 (try again later).")),
@@ -252,6 +252,10 @@ enum Snapshot {
                 CLIBoard(kind: .codex, shimInstalled: installed, commandFound: true, rows: [
                     s.cli(.codex, 1, "default", "ada@lovelace.dev", plan: "plus", active: true, usage: (12, 37, 3.1, 1)),
                     s.cli(.codex, 2, "side", nil, signedIn: false, usage: nil),
+                ]),
+                CLIBoard(kind: .agy, shimInstalled: installed, commandFound: true, rows: [
+                    s.cli(.agy, 1, "default", "ada@lovelace.dev", plan: "Google AI Pro", active: true, usage: (34, 12, 2.4, 3)),
+                    s.cli(.agy, 2, "studio", "studio@lovelace.dev", plan: "Google AI Ultra 5x", usage: (8, 22, 4.0, 9)),
                 ]),
             ]
         }
@@ -411,9 +415,9 @@ struct Make {
              signedIn: Bool = true, goodDays: Double? = nil,
              usage: (five: Double, week: Double, resetHours: Double, minutesAgo: Double)?, error: CLIQuotaError? = nil,
              scoped: (String, Double)? = nil, weekResetHours: Double = 90) -> CLIRow {
-        let folder = "/Users/ada/" + (kind == .claude ? ".claude" : ".codex")
-        let path = name == "default" ? "" : "\(kind.envVar)='\(folder)-profiles/\(name)' "
-        let launch = name == "default" ? "env -u \(kind.envVar) SWITCHER_BYPASS=1 \(kind.command)" : "\(path)\(kind.command)"
+        let profile = CLIProfile(kind: kind, name: name,
+                                 path: name == "default" ? "/Users/ada/\(kind.defaultFolderName)" : "/Users/ada/\(kind.profilesFolderName)/\(name)",
+                                 isDefault: name == "default")
         let quota = usage.map { u in
             CLIQuota(windows: [
                 CLIQuotaWindow(label: "5h", usedPercent: u.five, resetsAt: Date().addingTimeInterval(u.resetHours * 3600)),
@@ -424,8 +428,7 @@ struct Make {
         return CLIRow(
             kind: kind, number: number, name: name, alias: alias, isDefault: name == "default", isActive: active, email: email, plan: plan,
             signIn: signedIn ? .good(until: goodDays.map { Date().addingTimeInterval($0 * 86400) }) : .out,
-            loginCommand: path + (kind == .claude ? "claude auth login" : "codex login"),
-            launchCommand: launch,
+            loginCommand: kind.loginCommand(profile),
             quota: quota,
             quotaError: error,
             headroom: CLIUsage.headroom(quota, signedIn: signedIn, now: Date(), lastActivity: nil))

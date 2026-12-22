@@ -139,6 +139,10 @@ struct TerminalDoctorSettings: View {
             label = L.t("Not at end", "不在末尾")
             ok = false
             warn = true
+        case .malformed:
+            label = L.t("Invalid PATH block", "PATH 配置损坏")
+            ok = false
+            warn = true
         case .absent:
             label = L.t("Not added", "未写入")
             ok = false

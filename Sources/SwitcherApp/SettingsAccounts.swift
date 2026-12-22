@@ -108,7 +108,7 @@ struct AccountsSettings: View {
         let n = board.rows.count
         VStack(alignment: .leading, spacing: 6) {
             SectionHeader(
-                symbol: board.kind == .claude ? ToolID.claudeCode.symbol : ToolID.codex.symbol,
+                symbol: MenuTab(board.kind).symbol,
                 title: board.kind.displayName,
                 detail: n == 1 ? L.t("1 account", "1 个账号") : L.t("\(n) accounts", "\(n) 个账号")
             ) {

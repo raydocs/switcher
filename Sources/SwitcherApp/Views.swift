@@ -106,6 +106,8 @@ struct MenuView: View {
             cliContent(.claude)
         case .codex:
             cliContent(.codex)
+        case .agy:
+            cliContent(.agy)
         }
     }
 
@@ -385,7 +387,7 @@ struct MenuView: View {
                         Button("") { confirmingAdd = true }
                             .keyboardShortcut("n", modifiers: .command)
                     }
-                case .claudeCode, .codex:
+                case .claudeCode, .codex, .agy:
                     if let kind = tab.tool?.cliKind, let board = model.cliBoard(kind) {
                         ForEach(Array(board.rows.prefix(9).enumerated()), id: \.element.id) { index, row in
                             Button("") {
@@ -453,6 +455,7 @@ struct ToolTabs: View {
                 model.board(.antigravity)?.currentRow?.quota?.status() ?? .unknown,
                 model.cliBoard(.claude)?.active?.headroom.status ?? .unknown,
                 model.cliBoard(.codex)?.active?.headroom.status ?? .unknown,
+                model.cliBoard(.agy)?.active?.headroom.status ?? .unknown,
             ]
             if statuses.contains(.out) { return .red }
             if statuses.contains(.low) { return .orange }
@@ -469,6 +472,8 @@ struct ToolTabs: View {
             return cliDot(.claude)
         case .codex:
             return cliDot(.codex)
+        case .agy:
+            return cliDot(.agy)
         }
     }
 
@@ -493,7 +498,7 @@ struct ToolTabs: View {
             let who = b.currentRow.map { model.displayTabLabel($0.slot) } ?? L.t("Signed out", "未登录")
             let st = b.running ? L.t("Running", "运行中") : L.t("Not running", "未运行")
             return "\(tab.title) · \(st) · \(who)"
-        case .claudeCode, .codex:
+        case .claudeCode, .codex, .agy:
             guard let k = tab.tool?.cliKind, let b = model.cliBoard(k) else { return tab.title }
             let who = b.active.map { model.displayCLIActiveLabel($0) } ?? L.t("Signed out", "未登录")
             return "\(tab.title) · \(who)"

@@ -103,7 +103,7 @@ public final class Switchboard {
     }
 
     /// A read of every app, cheap enough to refresh whenever the menu opens.
-    public func board() -> [AppBoard] {
+    public func board(now: Date = Date()) -> [AppBoard] {
         let roster = noteSignedIn()
         let usage = ClaudeUsage.latest(env, roster: roster)
         let quotas = antigravityUsage.cached()
@@ -115,7 +115,9 @@ public final class Switchboard {
                 let s = saved[slot.account]
                 var u = p == .claude ? usage[slot.account] : nil
                 // The open account may be filling a new 5-hour window Claude has not read yet.
-                if slot.account == current, let a = u, a.age() > 5 * 3600 { u?.fiveHour = nil }
+                if slot.account == current, let a = u, a.age(now: now) > 5 * 3600 { u?.fiveHour = nil }
+                let rawQuota = p == .antigravity ? quotas[slot.account] : nil
+                let displayQuota = rawQuota?.current(now: now, activeInRunningApp: p == .antigravity && slot.account == current && prov.app.isRunning)
                 return AccountRow(
                     slot: slot,
                     isCurrent: slot.account == current,
@@ -123,7 +125,7 @@ public final class Switchboard {
                     setAsideAt: s.map { Date(timeIntervalSince1970: $0.setAsideAt) },
                     probablyExpired: s?.probablyExpired ?? false,
                     usage: u,
-                    quota: p == .antigravity ? quotas[slot.account] : nil
+                    quota: displayQuota
                 )
             }
             return AppBoard(provider: p, installed: prov.app.isInstalled, running: prov.app.isRunning, current: current, rows: rows, interrupted: prov.vault.hasInterruptedSwap)
