@@ -32,6 +32,10 @@
   account's sign-in in place and opens the app again, already signed in. An Antigravity switch
   takes about two seconds.
 - **Next account.** One button moves to the next account in your list, skipping the ones you turned off.
+- **Find and organize accounts.** Press ⌘K in the menu to search visible tools, then use ↑↓ and Return.
+  Open Manage Accounts to favorite, group or select multiple accounts with Shift or ⌘. The 30-day filter
+  counts only recorded successful choices in this app, excluding unknown dates and active accounts.
+  When adding a CLI profile here, share tools, settings and history, share only tools or share nothing.
 - **Clean up old profiles.** Open Settings → Accounts → Manage accounts. Search by name or app,
   or filter for missing sign-ins, possibly expired logins or duplicate accounts within one CLI.
   Archive hides profiles from this Mac’s menu and Next Account, keeping sign-ins, history and CLI

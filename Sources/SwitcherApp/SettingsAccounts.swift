@@ -12,6 +12,7 @@ struct AccountsSettings: View {
     @State private var dropTarget: String?
     @State private var creatingSandbox = false
     @State private var organizing = false
+    @Environment(\.openSettings) private var openSettings
 
     init(model: AppModel, staged: SettingsPage.Staged = .init()) {
         self.model = model
@@ -28,8 +29,9 @@ struct AccountsSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Metrics.settingsGap) {
             HStack {
-                Text(L.t("Archive, restore or remove accounts", "归档、恢复或移除账号"))
-                    .foregroundStyle(.secondary)
+                Button { AccountWindow.show(model, settings: openSettings) } label: {
+                    Label(L.t("Account Center", "账号中心"), systemImage: "sidebar.left")
+                }.buttonStyle(.link)
                 Spacer()
                 Button { organizing = true } label: {
                     Label(L.t("Manage accounts…", "整理账号…"), systemImage: "checklist")

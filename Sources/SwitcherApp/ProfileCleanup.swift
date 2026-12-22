@@ -92,13 +92,15 @@ struct ProfileCleanup: View {
     @State private var review = false
     @State private var running = false
     @State private var failures: [CleanupItem]?
+    private let close: (() -> Void)?
 
-    init(model: AppModel, previewReview: Bool? = nil) {
+    init(model: AppModel, reviewing items: [CleanupItem] = [], close: (() -> Void)? = nil, previewReview: Bool? = nil) {
         self.model = model
-        if let previewReview {
-            let items = model.cleanupItems.filter { !$0.protected && $0.needsLogin }
-            _selected = State(initialValue: Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) }))
-            _review = State(initialValue: previewReview)
+        self.close = close
+        if previewReview != nil || !items.isEmpty {
+            let initial = previewReview == nil ? items : model.cleanupItems.filter { !$0.protected && $0.needsLogin }
+            _selected = State(initialValue: Dictionary(uniqueKeysWithValues: initial.map { ($0.id, $0) }))
+            _review = State(initialValue: previewReview ?? true)
         }
     }
 
@@ -190,12 +192,14 @@ struct ProfileCleanup: View {
                 }
                 Spacer()
                 if failures != nil {
-                    Button(L.t("Done", "完成")) { dismiss() }.keyboardShortcut(.defaultAction)
+                    Button(L.t("Done", "完成")) { if let close { close() } else { dismiss() } }.keyboardShortcut(.defaultAction)
                 } else if running {
                     ProgressView().controlSize(.small)
                     Text(L.t("Removing…", "正在移除…"))
                 } else if review {
-                    Button(L.t("Back", "返回")) { review = false }.keyboardShortcut(.cancelAction)
+                    Button(close != nil ? L.t("Cancel", "取消") : L.t("Back", "返回")) {
+                        if let close { close() } else { review = false }
+                    }.keyboardShortcut(.cancelAction)
                     Button(L.t("Remove", "确认移除")) {
                         running = true
                         model.cleanUp(rows) { failures = $0; running = false }

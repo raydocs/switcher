@@ -13,6 +13,7 @@ let package = Package(
         .target(name: "SwitcherCore", swiftSettings: [.swiftLanguageMode(.v5)]),
         .executableTarget(name: "switcher", dependencies: ["SwitcherCore"], swiftSettings: [.swiftLanguageMode(.v5)]),
         .executableTarget(name: "SwitcherApp", dependencies: ["SwitcherCore"], swiftSettings: [.swiftLanguageMode(.v5)]),
+        .testTarget(name: "SwitcherAppTests", dependencies: ["SwitcherApp"], swiftSettings: [.swiftLanguageMode(.v5)]),
         .testTarget(name: "SwitcherCoreTests", dependencies: ["SwitcherCore"], swiftSettings: [.swiftLanguageMode(.v5)]),
     ]
 )
