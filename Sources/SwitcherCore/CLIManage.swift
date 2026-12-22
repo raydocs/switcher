@@ -116,7 +116,7 @@ extension CLIProfiles {
     /// back to the default account first. The folder goes to the Trash (its sessions are shared
     /// links, so nothing of the default account goes with it). Sign the CLI out first
     /// (`kind.logoutArguments`) so its keychain item goes too.
-    public func remove(_ profile: CLIProfile, toTrash: Bool = true) throws {
+    public func remove(_ profile: CLIProfile, toTrash: Bool = true, expected: CleanupIdentity? = nil) throws {
         let lock = try pointerLock(profile.kind)
         defer { withExtendedLifetime(lock) {} }
         guard !profile.isDefault else { throw SwitcherError.message("the default account stays; sign it out with the CLI itself") }
@@ -125,6 +125,9 @@ extension CLIProfiles {
         }
         let folder = try lockForRemoval(profile)
         defer { try? folder.close() }
+        if let expected, cleanupIdentity(profile) != expected {
+            throw SwitcherError.message(L10n.t("This profile changed. Check it before removing it again.", "配置已更改，请重新核对后再移除。"))
+        }
         if active(profile.kind).path == profile.path { try setActiveLocked(defaultProfile(profile.kind)) }
         try dispose(profile, toTrash: toTrash)
     }

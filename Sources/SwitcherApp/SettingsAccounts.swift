@@ -325,7 +325,7 @@ struct AccountSettingsRow: View {
                 status
             }
             Spacer(minLength: 8)
-            if hovering || forcedHover { actions }
+            actions.opacity(hovering || forcedHover ? 1 : 0).allowsHitTesting(hovering || forcedHover)
             SwitchControl(isOn: Binding(
                 get: { included ?? !row.slot.disabled },
                 set: {
@@ -491,17 +491,7 @@ struct AccountSettingsRow: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            HStack(spacing: 6) {
-                Spacer()
-                Button(L.t("Cancel", "取消")) { removing = nil }
-                    .buttonStyle(SoftButtonStyle(compact: true))
-                    .keyboardShortcut(.cancelAction)
-                Button(L.t("Remove", "移除")) {
-                    model.remove(provider, row.id)
-                    removing = nil
-                }
-                .buttonStyle(SoftButtonStyle(kind: .destructive, compact: true))
-            }
+            RemovalActions(removing: $removing, key: key, allowed: !row.isCurrent) { model.remove(provider, row, completion: $0) }
         }
         .padding(.top, 4)
     }
@@ -607,9 +597,7 @@ struct CLIAccountSettingsRow: View {
                 status
             }
             Spacer(minLength: 8)
-            if showActions {
-                actions
-            }
+            actions.opacity(showActions ? 1 : 0).allowsHitTesting(showActions)
             if row.isActive {
                 HStack(spacing: 3) {
                     Image(systemName: "checkmark").font(.caption2.weight(.bold))
@@ -681,7 +669,7 @@ struct CLIAccountSettingsRow: View {
             }
             icon("trash", row.isDefault
                 ? L.t("The default folder stays. Sign out inside the CLI itself.", "默认文件夹无法移除，可在 CLI 内自行退出登录。")
-                : L.t("Remove…", "移除…"), disabled: row.isDefault) {
+                : L.t("Remove…", "移除…"), disabled: !model.canRemoveCLI(row)) {
                 renaming = nil
                 removing = key
             }
@@ -724,7 +712,7 @@ struct CLIAccountSettingsRow: View {
             renaming = nil
             removing = key
         }
-        .disabled(row.isDefault)
+        .disabled(!model.canRemoveCLI(row))
     }
 
     private var renameForm: some View {
@@ -795,17 +783,8 @@ struct CLIAccountSettingsRow: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            HStack(spacing: 6) {
-                Spacer()
-                Button(L.t("Cancel", "取消")) { removing = nil }
-                    .buttonStyle(SoftButtonStyle(compact: true))
-                    .keyboardShortcut(.cancelAction)
-                Button(L.t("Remove", "移除")) {
-                    model.removeCLI(row)
-                    removing = nil
-                }
-                .buttonStyle(SoftButtonStyle(kind: .destructive, compact: true))
-            }
+            RemovalActions(removing: $removing, key: key, allowed: model.canRemoveCLI(row)) { model.removeCLI(row, completion: $0) }
+                .onChange(of: row.cleanupIdentity) { if removing == key { removing = nil } }
         }
         .padding(.top, 4)
     }

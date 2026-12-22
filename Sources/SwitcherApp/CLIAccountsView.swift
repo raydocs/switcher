@@ -304,7 +304,7 @@ struct CLIRowView: View {
     private var usable: Bool { !row.isActive && !needsSignIn && !isRemoving && model.cliSigningIn[row.kind] != row.name }
     private var highlighted: Bool { (hovering || forcedHover || focused) && usable }
     private var needsRenewal: Bool { row.quotaError == .signInExpired && !needsSignIn && row.kind == .claude }
-    private var canRemove: Bool { !row.isDefault && !isProfileBusy }
+    private var canRemove: Bool { model.canRemoveCLI(row) }
     private var signInBusy: Bool { model.cliStarting.contains(row.kind) || model.cliSigningIn[row.kind] != nil }
     private var activeResets: (passes: [CLIResetPass], hasUnattributedReset: Bool) {
         needsSignIn ? ([], false) : CLIUsage.activeResets(row.quota, now: Date())
@@ -384,11 +384,11 @@ struct CLIRowView: View {
             }
         }
         .overlay(alignment: .topTrailing) {
-            if showMenu {
-                moreMenu
-                    .padding(.trailing, Metrics.rowH)
-                    .padding(.top, Metrics.rowV)
-            }
+            moreMenu
+                .padding(.trailing, Metrics.rowH)
+                .padding(.top, Metrics.rowV)
+                .opacity(showMenu ? 1 : 0)
+                .allowsHitTesting(showMenu)
         }
         .contextMenu { if !model.isBusy && model.cliSigningIn[row.kind] == nil { menuItems } }
         .onHover { hovering = $0 }
@@ -499,7 +499,7 @@ struct CLIRowView: View {
             renaming = nil
             removing = row.id
         }
-        .disabled(row.isDefault)
+        .disabled(!canRemove)
     }
 
     private var renameForm: some View {
@@ -578,17 +578,8 @@ struct CLIRowView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            HStack(spacing: 6) {
-                Spacer()
-                Button(L.t("Cancel", "取消")) { removing = nil }
-                    .buttonStyle(SoftButtonStyle(compact: true))
-                    .keyboardShortcut(.cancelAction)
-                Button(L.t("Remove", "移除")) {
-                    model.removeCLI(row)
-                    removing = nil
-                }
-                .buttonStyle(SoftButtonStyle(kind: .destructive, compact: true))
-            }
+            RemovalActions(removing: $removing, key: row.id, allowed: canRemove) { model.removeCLI(row, completion: $0) }
+                .onChange(of: row.cleanupIdentity) { if removing == row.id { removing = nil } }
         }
         .padding(.horizontal, Metrics.rowH)
         .padding(.vertical, Metrics.rowV)

@@ -1523,16 +1523,20 @@ final class AppModel {
         }
     }
 
+    func canRemoveCLI(_ row: CLIRow) -> Bool {
+        !row.isDefault && (row.cleanupIdentity != nil || isPreview) && !isCLIProfileBusy(row.kind, name: row.name)
+    }
+
     /// Sign a CLI account out (bounded wait) and move its profile folder to the Trash.
-    func removeCLI(_ row: CLIRow) {
-        guard !isPreview, !row.isDefault, !isCLIProfileBusy(row.kind, name: row.name) else { return }
+    func removeCLI(_ row: CLIRow, completion: @escaping @MainActor () -> Void) {
+        guard !isPreview, canRemoveCLI(row), let expected = row.cleanupIdentity else { completion(); return }
         cliRemoving.insert(row.id)
         clearCLIQuotaState(row.id, clearAttempt: true)
         let cli = self.cli, keychain = self.cliKeychain, coreQueue = self.queue, seqBox = self.cliSeqBox
         let kind = row.kind, name = row.name, rowID = row.id, label = displayCLIActiveLabel(row)
         DispatchQueue.global(qos: .userInitiated).async {
             var keychainLeft = false
-            if let p = try? Self.profile(cli, kind, name) {
+            if let p = try? Self.profile(cli, kind, name), cli.cleanupIdentity(p) == expected {
                 if !kind.logoutArguments.isEmpty, cli.signIn(p, keychain: keychain).state != .signedOut,
                    let real = Self.realBinary(cli, kind)
                 {
@@ -1550,7 +1554,7 @@ final class AppModel {
             coreQueue.async {
                 let result = Result {
                     let p = try Self.profile(cli, kind, name)
-                    try cli.remove(p)
+                    try cli.remove(p, expected: expected)
                     CLIQuotaCache(env: cli.env).remove(for: p)
                 }
                 let boards = Self.readCLI(cli, keychain)
@@ -1560,6 +1564,7 @@ final class AppModel {
                     self.cliRemoving.remove(rowID)
                     self.clearCLIQuotaState(rowID, clearAttempt: true)
                     self.setCLI(boards, seq: seq)
+                    completion()
                     switch result {
                     case .success:
                         self.banner = leftOver
@@ -2273,8 +2278,18 @@ final class AppModel {
         edit { try Roster.edit($0.env) { try $0.reorder(p, account, toIndex: fullIndex) } }
     }
 
-    func remove(_ p: ProviderID, _ account: String) {
-        edit { try $0.remove(p, account: account) }
+    func remove(_ p: ProviderID, _ row: AccountRow, completion: @escaping @MainActor () -> Void) {
+        guard !isPreview, !isBusy, !row.isCurrent else { completion(); return }
+        let board = self.board
+        queue.async {
+            let result = Result { try board.remove(p, account: row.id, expected: row) }
+            let boards = board.board()
+            Task { @MainActor in
+                self.allBoards = boards
+                if case .failure(let error) = result { self.banner = Banner(kind: .error, text: error.localizedDescription) }
+                completion()
+            }
+        }
     }
 
     func setArchived(_ items: [CleanupItem], archived: Bool) {
@@ -2297,6 +2312,7 @@ final class AppModel {
         }
         let ids = reserved
         cliRemoving.formUnion(ids)
+        let seqBox = cliSeqBox
         queue.async {
             let failed = items.filter { item in
                 do {
@@ -2310,11 +2326,15 @@ final class AppModel {
                     return false
                 } catch { return true }
             }
+            // Publish the refreshed lists and the result together so dismissed sheets never show stale rows.
+            let boards = board.board()
+            let cliBoards = ids.isEmpty ? nil : Self.readCLI(cli, keychain)
+            let seq = seqBox.next()
             Task { @MainActor in
                 self.cliRemoving.subtract(ids)
                 for id in ids { self.clearCLIQuotaState(id, clearAttempt: true) }
-                self.refresh()
-                self.refreshCLI()
+                self.allBoards = boards
+                if let cliBoards { self.setCLI(cliBoards, seq: seq) }
                 completion(failed)
             }
         }
