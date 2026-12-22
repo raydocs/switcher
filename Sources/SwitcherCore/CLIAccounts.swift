@@ -291,14 +291,22 @@ public struct CLIDoctor {
                         else if days < 5 { add(.warn, "\(label): the sign-in runs out in \(Int(days.rounded(.up))) day(s) unless it is used") }
                     }
                 }
+                let sharing: CLIProfiles.Sharing
+                do { sharing = try profiles.sharing(p) }
+                catch {
+                    add(.problem, "\(label): \(error.localizedDescription)")
+                    continue
+                }
                 for c in profiles.checkLinks(p) {
                     switch c.state {
                     case .ok, .nothingToShare: break
+                    case .indirectTool: add(.problem, "\(label): the default \(c.item) is itself a symlink; check its target")
                     case .missing: add(.note, "\(label): \(c.item) is not linked yet (`switcher cli link` adds it)")
                     case .wrongTarget(let t): add(.warn, "\(label): \(c.item) links to \(t), not the default folder")
                     case .replaced: add(.warn, "\(label): \(c.item) is a real file now, not a link; it no longer follows the default folder")
                     }
                 }
+                guard sharing == .all else { continue }
                 let mcp = profiles.mcpDifference(p)
                 if !mcp.missing.isEmpty { add(.note, "\(label): MCP servers only the default account has: \(mcp.missing.joined(separator: ", "))") }
             }

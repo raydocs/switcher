@@ -77,13 +77,24 @@ Each account gets its own folder, and Switcher points new terminal sessions at o
   `~/.local/share/switcher/bin` and adds one PATH line at the end of `~/.zshrc`. A shim reads the
   pointer, sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME` for that process, and runs the real CLI. For the
   default account it sets nothing. `switcher cli uninstall` removes both.
-- **Shared settings.** A new profile symlinks your configuration and history from the default folder,
+- **Shared settings.** By default a new profile symlinks configuration and history from the default folder,
   so `--resume` still finds your sessions after a switch. Shared (Claude Code): `agents`, `commands`,
   `skills`, `plugins`, `scripts`, `hooks`, `projects`, `file-history`, `todos`, `CLAUDE.md`,
   `settings.json`, `keybindings.json`, `history.jsonl`. Shared (Codex): `skills`, `plugins`, `rules`,
   `prompts`, `sessions`, `archived_sessions`, `AGENTS.md`, `config.toml`, `session_index.jsonl`,
   `history.jsonl`. Everything else stays per account: the sign-in, caches, databases and, for Claude
   Code, `.claude.json`.
+
+**Choose sharing when creating a CLI profile.** `switcher cli add cc work --share tools` links only
+`agents`, `commands`, `skills` for Claude Code or `skills`, `rules`, `prompts` for Codex. Top-level tool
+symlinks are refused. `switcher cli add co client --share none` creates no shared links. Neither mode
+copies Claude project trust or MCP settings. This controls Switcher's links, not filesystem access:
+shared tools remain writable, and private history goes to the Trash with the profile.
+
+`--share all` keeps the original behavior, as do the menu bar and profiles without `.switcher-sharing`.
+Keep that file with the profile. Use `cli list` to see the policy and `cli doctor` to check it. Only run
+`cli link` with a version that supports `--share`: older versions may link history back in. Existing
+profiles cannot change mode in place.
 
 The folder layout is the same one [token-arcade](https://github.com/raydocs/token-arcade) uses.
 Switcher also coexists with Orca: if `CLAUDE_CONFIG_DIR` or `CODEX_HOME` is already set, the shim
