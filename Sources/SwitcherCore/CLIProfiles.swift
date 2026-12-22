@@ -218,11 +218,15 @@ public final class CLIProfiles {
         return all[(i + 1) % all.count]
     }
 
-    /// Create a profile folder (0700), link the shared configuration into it and, for Claude,
-    /// seed its `.claude.json` with the default account's MCP servers and project trust. The
-    /// account is signed in afterwards with `kind.loginCommand(profile)`.
+    public enum Sharing: String, Sendable {
+        case all, tools, none
+    }
+
+    private static let marker = ".switcher-sharing"
+
+    /// Publish the policy before a concurrent `cli link` can discover the profile.
     @discardableResult
-    public func add(_ kind: CLIKind, name: String) throws -> CLIProfile {
+    public func add(_ kind: CLIKind, name: String, sharing: Sharing = .all) throws -> CLIProfile {
         guard CLIPath.isValidName(name) else { throw SwitcherError.message("use letters, digits, - _ . for the name (not \"default\")") }
         let path = env.profilesRoot(kind) + "/" + name
         let root = env.profilesRoot(kind)
@@ -234,10 +238,27 @@ public final class CLIProfiles {
         guard !FS.exists(URL(fileURLWithPath: path)) else { throw SwitcherError.message("\(path) already exists") }
         try FS.makePrivateDir(URL(fileURLWithPath: root, isDirectory: true))
         try requireRealRoot()
-        try FS.makePrivateDir(URL(fileURLWithPath: path, isDirectory: true))
+        let staging = URL(fileURLWithPath: root).appendingPathComponent(".adding-\(UUID().uuidString)")
+        try FS.makePrivateDir(staging)
+        defer { try? fm.removeItem(at: staging) }
+        if sharing != .all {
+            try FS.atomicWrite(Data(sharing.rawValue.utf8), to: staging.appendingPathComponent(Self.marker))
+        }
         let profile = CLIProfile(kind: kind, name: name, path: path, isDefault: false)
-        _ = try applyLinks(profile)
-        if kind == .claude { try seedClaudeJSON(profile) }
+        let fd = open(staging.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard fd >= 0 else { throw POSIXError.current("opening \(staging.path)") }
+        defer { close(fd) }
+        let linked = try applyLinks(profile, dirFD: fd)
+        if sharing == .tools {
+            for item in linked {
+                let source = env.defaultFolder(kind) + "/" + item
+                guard let mode = Self.lstatMode(source), mode & S_IFMT != S_IFLNK else {
+                    throw SwitcherError.message("\(source) changed during profile creation; retry")
+                }
+            }
+        }
+        if kind == .claude && sharing == .all { try seedClaudeJSON(in: staging) }
+        try FS.move(staging, to: URL(fileURLWithPath: path))
         return profile
     }
 
@@ -273,7 +294,30 @@ public final class CLIProfiles {
 
     // MARK: Shared configuration
 
-    /// What every profile shares with the default folder, as symlinks into it: configuration,
+    public func sharing(_ profile: CLIProfile) throws -> Sharing {
+        guard !profile.isDefault else { return .all }
+        let fd = try openFolder(profile)
+        defer { close(fd) }
+        return try sharing(dirFD: fd)
+    }
+
+    private func sharing(dirFD fd: Int32) throws -> Sharing {
+        let file = openat(fd, Self.marker, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        if file < 0 && errno == ENOENT { return .all } // Legacy profiles have no marker.
+        guard file >= 0 else { throw POSIXError.current("opening \(Self.marker)") }
+        defer { close(file) }
+        var st = stat()
+        var bytes = [UInt8](repeating: 0, count: 16)
+        guard fstat(file, &st) == 0, st.st_mode & S_IFMT == S_IFREG,
+              st.st_size > 0, st.st_size < bytes.count,
+              read(file, &bytes, bytes.count) == st.st_size,
+              let mode = Sharing(rawValue: String(decoding: bytes.prefix(Int(st.st_size)), as: UTF8.self)) else {
+            throw SwitcherError.message("invalid \(Self.marker); refusing to link")
+        }
+        return mode
+    }
+
+    /// What the default sharing mode links from the default folder: configuration,
     /// and the session history so `--resume` works after a switch. Sign-ins, `.claude.json`,
     /// caches and databases stay per profile. Verified on claude 2.1.323 / codex 0.167.2 that
     /// `plugin enable/disable` and `codex mcp add/remove` write through a `settings.json` /
@@ -313,7 +357,8 @@ public final class CLIProfiles {
             guard relative || (key.hasSuffix("_file") && !value.hasPrefix("/") && !value.hasPrefix("~")) else { continue }
             if relative { value.removeFirst(2) }
             guard let first = value.split(separator: "/").first.map(String.init),
-                  first != ".", first != "..", !first.isEmpty, !Self.neverShared.contains(first),
+                  first != ".", first != "..", !first.isEmpty, !Self.neverShared.contains(first.lowercased()),
+                  first.lowercased() != Self.marker,
                   !items.contains(first),
                   FS.exists(URL(fileURLWithPath: env.defaultFolder(kind) + "/" + first)) else { continue }
             items.append(first)
@@ -323,6 +368,7 @@ public final class CLIProfiles {
 
     public enum LinkState: Equatable, Sendable {
         case ok
+        case indirectTool
         /// Nothing there yet (applyLinks makes it).
         case missing
         /// The default folder has nothing to share under this name.
@@ -343,17 +389,35 @@ public final class CLIProfiles {
         let fd = open(profile.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard fd >= 0 else { return [] }
         defer { close(fd) }
-        return linkChecks(profile, dirFD: fd)
+        return (try? linkChecks(profile, dirFD: fd)) ?? []
     }
 
     /// Link states read relative to the open folder, so a path swapped meanwhile is not followed.
-    private func linkChecks(_ profile: CLIProfile, dirFD fd: Int32) -> [LinkCheck] {
+    private func linkChecks(_ profile: CLIProfile, dirFD fd: Int32) throws -> [LinkCheck] {
         let source = env.defaultFolder(profile.kind)
-        return sharedItems(profile.kind).map { item in
+        let items: [String]
+        let mode = try sharing(dirFD: fd)
+        switch mode {
+        case .all: items = sharedItems(profile.kind)
+        case .tools:
+            switch profile.kind {
+            case .claude: items = ["agents", "commands", "skills"]
+            case .codex: items = ["skills", "rules", "prompts"]
+            }
+        case .none: return []
+        }
+        return try items.map { item in
             let target = source + "/" + item
+            let sourceMode = Self.lstatMode(target)
+            if mode == .tools {
+                if sourceMode == nil && errno != ENOENT { throw POSIXError.current("checking \(target)") }
+                if let sourceMode, sourceMode & S_IFMT == S_IFLNK {
+                    return LinkCheck(item: item, state: .indirectTool)
+                }
+            }
             var st = stat()
             if fstatat(fd, item, &st, AT_SYMLINK_NOFOLLOW) != 0 {
-                return LinkCheck(item: item, state: FS.exists(URL(fileURLWithPath: target)) ? .missing : .nothingToShare)
+                return LinkCheck(item: item, state: sourceMode == nil ? .nothingToShare : .missing)
             }
             guard (st.st_mode & S_IFMT) == S_IFLNK else { return LinkCheck(item: item, state: .replaced) }
             var buf = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
@@ -370,8 +434,16 @@ public final class CLIProfiles {
         guard !profile.isDefault else { return [] }
         let fd = try openFolder(profile)
         defer { close(fd) }
+        return try applyLinks(profile, dirFD: fd)
+    }
+
+    private func applyLinks(_ profile: CLIProfile, dirFD fd: Int32) throws -> [String] {
+        let checks = try linkChecks(profile, dirFD: fd)
+        if let blocked = checks.first(where: { $0.state == .indirectTool }) {
+            throw SwitcherError.message("\(profile.name): \(blocked.item) is itself a symlink; use --share none or a real tool folder")
+        }
         var made: [String] = []
-        for check in linkChecks(profile, dirFD: fd) where check.state == .missing {
+        for check in checks where check.state == .missing {
             let target = env.defaultFolder(profile.kind) + "/" + check.item
             if symlinkat(target, fd, check.item) != 0 {
                 if errno == EEXIST { continue }
@@ -386,16 +458,16 @@ public final class CLIProfiles {
     /// signed-in account, its caches and flags) Claude Code writes for the new account itself.
     public static let seededClaudeKeys = ["mcpServers", "projects", "hasCompletedOnboarding", "theme"]
 
-    func seedClaudeJSON(_ profile: CLIProfile) throws {
-        if let why = folderProblem(profile) { throw SwitcherError.message("not writing into \(why)") }
-        let dest = env.claudeJSON(profile)
-        guard !FS.exists(URL(fileURLWithPath: dest)),
+    private func seedClaudeJSON(in staging: URL) throws {
+        guard FS.isDirectory(staging) else { throw SwitcherError.message("not a real profile folder") }
+        let dest = staging.appendingPathComponent(".claude.json")
+        guard !FS.exists(dest),
               let data = fm.contents(atPath: env.claudeJSON(defaultProfile(.claude))),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         let seed = root.filter { Self.seededClaudeKeys.contains($0.key) }
         guard !seed.isEmpty else { return }
         let out = try JSONSerialization.data(withJSONObject: seed, options: [.prettyPrinted, .sortedKeys])
-        try FS.atomicWrite(out, to: URL(fileURLWithPath: dest))
+        try FS.atomicWrite(out, to: dest)
     }
 
     /// `mcpServers` names the default account has and this profile lacks, and the other way round.

@@ -67,6 +67,10 @@ scripts/bundle.sh && cp -R dist/Switcher.app /Applications/
 - **垫片（shim）。** `switcher cli install` 会在 `~/.local/share/switcher/bin` 放入小的 `claude` 和 `codex` 垫片，并在 `~/.zshrc` 末尾加一行 PATH。垫片读取指针，为该进程设置 `CLAUDE_CONFIG_DIR` 或 `CODEX_HOME`，然后运行真正的 CLI。默认账号则什么都不设。`switcher cli uninstall` 会把两者都删掉。
 - **共享设置。** 新建的配置文件夹会从默认文件夹链接你的配置和历史，所以切换之后 `--resume` 仍能找到你的会话。共享项（Claude Code）：`agents`、`commands`、`skills`、`plugins`、`scripts`、`hooks`、`projects`、`file-history`、`todos`、`CLAUDE.md`、`settings.json`、`keybindings.json`、`history.jsonl`。共享项（Codex）：`skills`、`plugins`、`rules`、`prompts`、`sessions`、`archived_sessions`、`AGENTS.md`、`config.toml`、`session_index.jsonl`、`history.jsonl`。其余内容各账号独立：登录状态、缓存、数据库，以及 Claude Code 的 `.claude.json`。
 
+**新建 CLI Profile 时可以选择共享范围。** `switcher cli add cc work --share tools` 只链接 Claude Code 的 `agents`、`commands`、`skills`，Codex 则只链接 `skills`、`rules`、`prompts`。如果这些顶层工具本身是符号链接，Switcher 会拒绝创建。`switcher cli add co client --share none` 不建共享链接。两种模式都不复制 Claude 的项目信任和 MCP 设置。这只控制 Switcher 建立的链接，不限制进程访问文件；共享工具可写，独立历史会随 Profile 一起移到废纸篓。
+
+`--share all`、菜单栏新建和没有 `.switcher-sharing` 文件的旧 Profile 都沿用原有共享方式。请保留该文件，用 `cli list` 查看策略、`cli doctor` 检查状态。已有 Profile 不支持原地更改策略。**只用支持 `--share` 的版本运行 `cli link`**，旧版可能重新链接历史。
+
 这套文件夹结构与 [token-arcade](https://github.com/raydocs/token-arcade) 相同。Switcher 也能和 Orca 共存：如果 `CLAUDE_CONFIG_DIR` 或 `CODEX_HOME` 已经设置，垫片会原样透传。设置 `SWITCHER_BYPASS=1` 可以让某一条命令跳过垫片。
 
 **快速开始**

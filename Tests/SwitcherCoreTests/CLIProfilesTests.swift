@@ -317,7 +317,7 @@ import Testing
         try FileManager.default.removeItem(atPath: p.path)
         box.symlink(p.path, to: outside)
         #expect(throws: (any Error).self) { try profiles.applyLinks(p) }
-        #expect(throws: (any Error).self) { try profiles.seedClaudeJSON(p) }
+        #expect(throws: (any Error).self) { try profiles.add(.claude, name: p.name) }
         #expect(try FileManager.default.contentsOfDirectory(atPath: outside).isEmpty)
         #expect(profiles.checkLinks(p).isEmpty)
     }
