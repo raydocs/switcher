@@ -191,7 +191,7 @@ public final class Switchboard {
 
     /// Take an account off the list and forget its saved sign-in. Not the one in use: it would
     /// join again at once.
-    public func remove(_ p: ProviderID, account: String, lockTimeout: TimeInterval = 30) throws {
+    public func remove(_ p: ProviderID, account: String, lockTimeout: TimeInterval = 30, expected: AccountRow? = nil) throws {
         let lock = try FileLock(provider(p).lockURL, timeout: lockTimeout)
         defer { withExtendedLifetime(lock) {} }
         if provider(p).vault.hasInterruptedSwap {
@@ -200,8 +200,17 @@ public final class Switchboard {
         if provider(p).current()?.id == account {
             throw SwitcherError.message("That account is signed in. Switch to another one first.")
         }
-        try provider(p).vault.forget(account)
-        try Roster.edit(env) { $0.remove(p, account) }
+        try Roster.edit(env) { roster in
+            let vault = provider(p).vault
+            if let expected {
+                let date = vault.isSaved(account) ? Date(timeIntervalSince1970: vault.about(vault.dir(account)).setAsideAt) : nil
+                guard !expected.isCurrent, roster.slot(p, account) == expected.slot, date == expected.setAsideAt else {
+                    throw SwitcherError.message("Account changed")
+                }
+            }
+            try vault.forget(account)
+            roster.remove(p, account)
+        }
     }
 
     public func resolve(_ p: ProviderID, _ query: String) -> Slot? { noteSignedIn().resolve(p, query) }

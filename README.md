@@ -32,6 +32,11 @@
   account's sign-in in place and opens the app again, already signed in. An Antigravity switch
   takes about two seconds.
 - **Next account.** One button moves to the next account in your list, skipping the ones you turned off.
+- **Clean up old profiles.** Open Settings → Accounts → Manage accounts. Search by name or app,
+  filter by Needs sign-in, then review all selections before removing them. A possibly expired login
+  is not a confirmed sign-out. Current and default accounts are protected. Desktop removal forgets
+  the saved sign-in. Quit any terminals using a profile first: signed-out CLI folders go to Trash
+  with their private history. Remove signed-in CLI accounts individually. Online accounts stay intact.
 - **Antigravity quota for every account.** See each account's Gemini and Claude quota (5-hour and
   weekly) side by side, so you know which one still has room before you switch.
 - **Add accounts the normal way.** "Add account" opens the app on its sign-in page. Sign in as usual
@@ -162,8 +167,8 @@ shown as 0 % when the CLI has not run since; otherwise it is left out until the 
 
 ## How it works
 
-An app's sign-in is a handful of files and keychain items. Switcher moves them; it never decrypts,
-reads or sends your credentials anywhere.
+Desktop switching moves sign-in files and keychain items locally. Account checks and quota reads
+use credentials locally or with the corresponding provider, as described below.
 
 | App | What a sign-in is |
 |---|---|

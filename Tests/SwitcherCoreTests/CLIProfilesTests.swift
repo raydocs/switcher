@@ -178,7 +178,7 @@ import Testing
         try profiles.setActive(a)
         #expect(box.read(box.env.pointer(.claude)) == root + "/a\n")
         #expect(box.mode(box.env.config) == 0o700)
-        #expect((try FileManager.default.contentsOfDirectory(atPath: box.env.config)).sorted() == ["active-claude"])
+        #expect((try FileManager.default.contentsOfDirectory(atPath: box.env.config)).sorted() == ["active-claude", "active-claude.lock"])
         try profiles.setActive(profiles.defaultProfile(.claude))
         #expect(box.read(box.env.pointer(.claude)) == "default\n")
 

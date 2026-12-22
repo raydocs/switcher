@@ -772,6 +772,25 @@ final class QuotaBox {
         }
     }
 
+    @Test func accountChangeDuringResetRetryDiscardsQuota() async throws {
+        let b = QuotaBox(), p = b.codex(), spawns = Spawns()
+        let auth = p.path + "/auth.json"
+        b.write(auth, #"{"tokens":{"account_id":"A","access_token":"first","refresh_token":"r"}}"#)
+        let refresh = #"printf '%s' '{"tokens":{"account_id":"A","access_token":"second","refresh_token":"r"}}' > "$CODEX_HOME/auth.json""#
+        let http = ScriptedHTTP()
+        http.handler = { _, headers in
+            if headers["Authorization"] == "Bearer first" { return (401, Data()) }
+            b.write(auth, #"{"tokens":{"account_id":"B","refresh_token":"new"}}"#)
+            return (200, Data())
+        }
+        await #expect(throws: CLIQuotaError.unavailable("Account changed during quota read; rerun.")) {
+            try await CodexQuota.read(profile: p, codexBinary: "codex", http: http, now: b.now,
+                                      environment: ["PATH": "/usr/bin:/bin"], timeout: 10,
+                                      spawn: spawns.spawn(script: self.script(in: b, afterLimits: refresh)))
+        }
+        #expect(http.calls.count == 2)
+    }
+
     @Test func savedResetCreditsAreReadRefreshedOn401AndNonFatalOnError() async throws {
         let b = QuotaBox(), p = b.codex(), spawns = Spawns()
         b.write(p.path + "/auth.json", #"{"auth_mode":"chatgpt","tokens":{"account_id":"acct-1","access_token":"at-initial","refresh_token":"rt-SECRET"}}"#)
@@ -944,13 +963,15 @@ final class QuotaBox {
         #expect(cache.quota(for: p, accountKey: nil, credentialFingerprint: fpA) == q)
         #expect(cache.quota(for: p, accountKey: nil) == nil)
         #expect(cache.load()[p.id] == nil)
+        let current = CLIUsageReport.build(profiles: b.profiles, kinds: [.agy], now: b.now, keychain: b.keychain)
+        #expect(current.clis.first?.accounts.first { $0.name == "work" }?.windows.first?.usedPercent == 12)
 
         // Re-login to another no-email account B: neither in-memory nor `--cached` report attributes A's quota to B.
         b.write(tokenPath, #"{"token":{"refresh_token":"r-account-B"}}"#)
         let fpB = try #require(b.profiles.credentialFingerprint(p, keychain: b.keychain))
         #expect(fpA != fpB)
         #expect(cache.quota(for: p, accountKey: nil, credentialFingerprint: fpB) == nil)
-        let report = CLIUsageReport.build(profiles: b.profiles, kinds: [.agy], now: b.now)
+        let report = CLIUsageReport.build(profiles: b.profiles, kinds: [.agy], now: b.now, keychain: b.keychain)
         let workEntry = try #require(report.clis.first?.accounts.first { $0.name == "work" })
         #expect(workEntry.windows.isEmpty)
     }

@@ -243,6 +243,22 @@ import Testing
         #expect(!run3.isRunning)
     }
 
+    @Test(arguments: ["", "{", "{}", #"{"access_token":"old","expiry_date":1000}"#])
+    func agyInvalidStagedTokenPreservesLogin(_ payload: String) throws {
+        let box = CLIBox()
+        let profile = try CLIProfiles(env: box.env).add(.agy, name: "work")
+        let destination = profile.path + "/antigravity-cli/antigravity-oauth-token"
+        let original = box.json(["token": ["refresh_token": "original"]])
+        box.write(destination, original, mode: 0o600)
+        let stage = try CLILoginRun.prepareAgyLoginStaging(for: profile)
+        box.write(stage + "/.gemini/jetski-standalone-oauth-token", payload)
+        #expect(throws: SwitcherError.self) {
+            try CLILoginRun.finalizeAgyLoginStaging(loginHome: stage, for: profile, succeeded: true)
+        }
+        #expect(try Data(contentsOf: URL(fileURLWithPath: destination)) == Data(original.utf8))
+        #expect(!FileManager.default.fileExists(atPath: stage))
+    }
+
     @Test func agyReloginPromotionFailureSurfacesNonZeroInsteadOfMaskingOldToken() throws {
         let box = CLIBox()
         let profiles = CLIProfiles(env: box.env)

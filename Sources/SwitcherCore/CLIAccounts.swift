@@ -38,16 +38,13 @@ public protocol CLIKeychain: AnyObject {
     func read(service: String, account: String?) -> String?
     /// Whether the item exists under an explicit keychain account.
     func exists(service: String, account: String?) -> Bool
+    func confirmedAbsent(service: String, account: String?) -> Bool
     /// Every `Claude Code-credentials*` service name in the login keychain.
     func claudeServices() -> [String]
-    /// Create or update one item. Only the agy account switch uses it.
-    func write(service: String, account: String, value: String) throws
 }
 
 public extension CLIKeychain {
-    func write(service: String, account: String, value: String) throws {
-        throw SwitcherError.message("this keychain is read-only")
-    }
+    func confirmedAbsent(service: String, account: String?) -> Bool { false }
 
     func read(service: String, account: String?) -> String? {
         guard account == nil else { return nil }
@@ -79,6 +76,11 @@ public final class LiveCLIKeychain: CLIKeychain {
         Self.security(["find-generic-password", "-a", account ?? self.account, "-s", service]).0 == 0
     }
 
+    public func confirmedAbsent(service: String, account: String?) -> Bool {
+        // security returns the low byte of errSecItemNotFound. Access failures are not absence.
+        Self.security(["find-generic-password", "-a", account ?? self.account, "-s", service]).0 == 44
+    }
+
     /// `security -w` prints lowercase hex whenever the secret contains non-ASCII UTF-8 or newlines.
     static func decodeSecurityOutput(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -101,26 +103,6 @@ public final class LiveCLIKeychain: CLIKeychain {
             }
         }
         return found.sorted()
-    }
-
-    /// `security -i` reads the command from stdin, so the secret never shows in a process list.
-    public func write(service: String, account: String, value: String) throws {
-        guard value.allSatisfy({ $0.isASCII && !$0.isWhitespace && $0 != "\"" && $0 != "\\" }),
-              service.allSatisfy({ $0.isLetter || $0.isNumber }), account.allSatisfy({ $0.isLetter || $0.isNumber }) else {
-            throw SwitcherError.message("refusing to write an unexpected keychain value")
-        }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        p.arguments = ["-i"]
-        let input = Pipe()
-        p.standardInput = input
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        try p.run()
-        input.fileHandleForWriting.write(Data("add-generic-password -U -s \(service) -a \(account) -w \(value)\n".utf8))
-        try? input.fileHandleForWriting.close()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0 else { throw SwitcherError.message("could not update the keychain item \(service)") }
     }
 
     static func security(_ args: [String]) -> (Int32, String) {
@@ -149,8 +131,8 @@ public final class MemoryCLIKeychain: CLIKeychain {
     public func exists(service: String, account: String?) -> Bool {
         read(service: service, account: account) != nil
     }
+    public func confirmedAbsent(service: String, account: String?) -> Bool { !exists(service: service, account: account) }
     public func claudeServices() -> [String] { items.keys.filter { $0.hasPrefix("Claude Code-credentials") }.sorted() }
-    public func write(service: String, account: String, value: String) throws { items["\(service)/\(account)"] = value }
 }
 
 extension CLIProfiles {
@@ -258,13 +240,13 @@ extension CLIProfiles {
             let claims = rawIDToken.flatMap(Self.jwtClaims) ?? [:]
             var email = Self.nonEmpty(record.json["id_token_email"]).flatMap { $0.contains("@") ? $0 : nil }
                 ?? Self.nonEmpty(claims["email"]).flatMap { $0.contains("@") ? $0 : nil }
+            // Desktop metadata is a display hint, not evidence of the current credential's owner.
+            let key = email?.lowercased() ?? Self.nonEmpty(claims["sub"]).map { "sub:\($0)" }
             if email == nil, profile.isDefault, record.fromKeychain {
                 email = agyDefaultFallbackEmail()
             }
-            let sub = Self.nonEmpty(claims["sub"])
             let tier = Self.nonEmpty(record.json["user_tier"])
             let plan = tier.map { AntigravityUsage.paidTiers[$0] ?? $0 }
-            let key = email?.lowercased() ?? sub.map { "sub:\($0)" }
             guard email != nil || plan != nil || key != nil else { return nil }
             return CLIIdentity(email: email, organization: nil, plan: plan, accountKey: key)
         }

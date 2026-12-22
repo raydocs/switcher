@@ -163,8 +163,12 @@ extension Process {
         terminate()
         let deadline = Date().addingTimeInterval(grace)
         while isRunning, Date() < deadline { usleep(20_000) }
-        if isRunning { kill(processIdentifier, SIGKILL) }
-        waitUntilExit()
+        // waitUntilExit spins a run loop which can stall on a Swift concurrency worker
+        // even after Foundation has reaped the child. Observe the same exit flag throughout.
+        if isRunning {
+            kill(processIdentifier, SIGKILL)
+            while isRunning { usleep(20_000) }
+        }
     }
 }
 

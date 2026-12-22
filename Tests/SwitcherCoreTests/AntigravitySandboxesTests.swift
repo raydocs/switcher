@@ -235,7 +235,23 @@ import Testing
         #expect(!FS.exists(mgr.pidURL("acc2")))
 
         // agy CLI environment sets isolated HOME + WSL_INTEROP + cli role.
-        let agyEnv = try mgr.agyEnvironment(for: "acc2", base: ["PATH": "/usr/bin"])
+        let inherited = ["ANTIGRAVITY_GEMINI_DIR": "/other", "PATH": "/usr/bin"]
+        let agyEnv = try mgr.agyEnvironment(for: "acc2", base: inherited)
+        #expect(agyEnv["ANTIGRAVITY_GEMINI_DIR"] == sb.homePath.path + "/.gemini")
+        #expect(agyEnv["SWITCHER_BYPASS"] == "1")
+        let fake = sb.homePath.appendingPathComponent("agy")
+        try Data("""
+        #!/bin/sh
+        test "$SWITCHER_BYPASS" = 1 && test "$ANTIGRAVITY_GEMINI_DIR" = "$HOME/.gemini"
+        """.utf8).write(to: fake)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fake.path)
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.environment = ["PATH": sb.homePath.path, "ANTIGRAVITY_GEMINI_DIR": "/other"]
+        shell.arguments = ["-c", "exec " + mgr.standaloneAgyCommand(for: "acc2")]
+        try shell.run()
+        shell.waitUntilExit()
+        #expect(shell.terminationStatus == 0)
         #expect(agyEnv["HOME"] == sb.homePath.path)
         #expect(agyEnv["WSL_INTEROP"] == "1")
         #expect(agyEnv["SSH_CONNECTION"] == AntigravitySandboxes.sshConnectionValue)

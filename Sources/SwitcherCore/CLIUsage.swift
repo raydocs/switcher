@@ -357,7 +357,8 @@ public struct CLIUsageReport: Codable, Equatable, Sendable {
     public static func build(profiles: CLIProfiles, kinds: [CLIKind] = CLIKind.allCases, now: Date = Date(),
                              keychain: CLIKeychain? = nil, signedIn: ((CLIProfile) -> Bool)? = nil,
                              errors: [String: String] = [:]) -> CLIUsageReport {
-        let cache = CLIQuotaCache(env: profiles.env).snapshot()
+        let cache = CLIQuotaCache(env: profiles.env)
+        let snapshot = cache.snapshot()
         let clis = kinds.map { kind -> CLI in
             let activity = CLIUsage.lastActivity(kind, env: profiles.env, now: now)
             let active = profiles.active(kind).path
@@ -383,7 +384,13 @@ public struct CLIUsageReport: Codable, Equatable, Sendable {
                     }
                 }
                 let isActive = p.path == active
-                let quota = isIn ? cache.quota(for: p, accountKey: identity?.accountKey) : nil
+                let quota: CLIQuota?
+                if !isIn { quota = nil }
+                else if let key = identity?.accountKey { quota = snapshot.quota(for: p, accountKey: key) }
+                else {
+                    let fp = keychain.flatMap { profiles.credentialFingerprint(p, keychain: $0) }
+                    quota = cache.quota(for: p, accountKey: nil, credentialFingerprint: fp)
+                }
                 let head = CLIUsage.headroom(quota, signedIn: isIn, now: now, lastActivity: activity, isActive: isActive, switchedAt: switchedAt)
                 heads.append((p.name, head))
                 let windows = (quota?.windows ?? []).compactMap { read -> Window? in

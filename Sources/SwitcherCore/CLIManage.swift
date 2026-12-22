@@ -48,10 +48,64 @@ extension CLIProfiles {
     /// items in it are links, removed as links (their targets in the default folder stay).
     public func discardUnsignedIn(_ profile: CLIProfile, keychain: CLIKeychain) throws {
         guard !profile.isDefault else { return }
-        guard signIn(profile, keychain: keychain).state == .signedOut else {
-            throw SwitcherError.message("\(profile.path) holds a sign-in now; leaving it")
+        guard let identity = cleanupIdentity(profile) else { throw SwitcherError.message("Profile changed") }
+        try removeInactive(identity, keychain: keychain, toTrash: false)
+    }
+
+    private func lockForRemoval(_ p: CLIProfile) throws -> FileHandle {
+        let folder = try CLILoginRun.lockFolder(p)
+        if p.kind == .agy {
+            let dir = p.path + "/antigravity-cli"
+            guard Self.isRealDirectory(dir),
+                  try !fm.contentsOfDirectory(atPath: dir).contains(where: { $0.hasPrefix(".login-home-") }) else {
+                throw SwitcherError.message("Check the agy login folder before removal")
+            }
         }
-        try removeFolder(profile)
+        return folder
+    }
+
+    public struct CleanupIdentity: Equatable, Sendable {
+        public let profile: CLIProfile
+        fileprivate let device: dev_t
+        fileprivate let inode: ino_t
+        fileprivate let birth: Date
+    }
+
+    public func cleanupIdentity(_ p: CLIProfile) -> CleanupIdentity? {
+        var st = stat()
+        guard !p.isDefault, folderProblem(p) == nil, lstat(p.path, &st) == 0,
+              st.st_mode & S_IFMT == S_IFDIR else { return nil }
+        let birth = Date(timeIntervalSince1970: Double(st.st_birthtimespec.tv_sec) + Double(st.st_birthtimespec.tv_nsec) / 1e9)
+        return CleanupIdentity(profile: p, device: st.st_dev, inode: st.st_ino, birth: birth)
+    }
+
+    /// Batch removal never runs logout or redirects the active pointer. Treat unreadable,
+    /// malformed and partial credentials as protected, even when signIn reports signedOut.
+    public func removeInactive(_ expected: CleanupIdentity, keychain: CLIKeychain, toTrash: Bool = true) throws {
+        let p = expected.profile
+        let lock = try pointerLock(p.kind)
+        defer { withExtendedLifetime(lock) {} }
+        let changed = SwitcherError.message("Profile changed or still holds credentials")
+        guard cleanupIdentity(p) == expected else { throw changed }
+        let folder = try lockForRemoval(p)
+        defer { try? folder.close() }
+        let credential: String
+        switch p.kind {
+        case .claude:
+            guard keychain.confirmedAbsent(service: claudeKeychainService(configDir: p.path), account: nil) else { throw changed }
+            credential = "/.credentials.json"
+        case .codex:
+            guard keychain.confirmedAbsent(service: codexKeychainService, account: codexKeychainAccount(path: p.path)) else { throw changed }
+            credential = "/auth.json"
+        case .agy:
+            credential = "/antigravity-cli/antigravity-oauth-token"
+        }
+        var st = stat()
+        let current = active(p.kind)
+        guard current.isDefault || (current.path != p.path && cleanupIdentity(current)?.inode != expected.inode),
+              lstat(p.path + credential, &st) != 0, errno == ENOENT, cleanupIdentity(p) == expected else { throw changed }
+        try dispose(p, toTrash: toTrash)
+        CLIQuotaCache(env: env).remove(for: p)
     }
 
     /// Remove an account: never the default one. When it is the active account, new processes go
@@ -59,11 +113,19 @@ extension CLIProfiles {
     /// links, so nothing of the default account goes with it). Sign the CLI out first
     /// (`kind.logoutArguments`) so its keychain item goes too.
     public func remove(_ profile: CLIProfile, toTrash: Bool = true) throws {
+        let lock = try pointerLock(profile.kind)
+        defer { withExtendedLifetime(lock) {} }
         guard !profile.isDefault else { throw SwitcherError.message("the default account stays; sign it out with the CLI itself") }
         guard folderProblem(profile) == nil else {
             throw SwitcherError.message("\(profile.path) is not one of Switcher's account folders")
         }
-        if active(profile.kind).path == profile.path { try setActive(defaultProfile(profile.kind)) }
+        let folder = try lockForRemoval(profile)
+        defer { try? folder.close() }
+        if active(profile.kind).path == profile.path { try setActiveLocked(defaultProfile(profile.kind)) }
+        try dispose(profile, toTrash: toTrash)
+    }
+
+    private func dispose(_ profile: CLIProfile, toTrash: Bool) throws {
         if toTrash {
             try FileManager.default.trashItem(at: URL(fileURLWithPath: profile.path, isDirectory: true), resultingItemURL: nil)
         } else {
@@ -151,6 +213,7 @@ public final class CLILoginRun: @unchecked Sendable {
     private var inputPipe: Pipe?
     private var codeSent = false
     private var agyLoginStage: String?
+    private var loginFolder: FileHandle?
     private var browserCapture: CLIBrowserCapture.Session?
     private var finalized = false
     private var finalizeError: String?
@@ -197,6 +260,24 @@ public final class CLILoginRun: @unchecked Sendable {
         return profile.isDefault ? parent : (parent as NSString).deletingLastPathComponent
     }
 
+    /// Coordinate Switcher's GUI and terminal sign-ins with cleanup without blocking other profiles.
+    public static func lockFolder(_ profile: CLIProfile) throws -> FileHandle {
+        let fd = open(profile.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError.current("opening profile folder") }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var opened = stat(), current = stat()
+        let deadline = Date().addingTimeInterval(1)
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK, Date() < deadline else { throw SwitcherError.message("Profile is busy") }
+            usleep(20_000)
+        }
+        guard fstat(fd, &opened) == 0, lstat(profile.path, &current) == 0,
+              opened.st_dev == current.st_dev, opened.st_ino == current.st_ino else {
+            throw SwitcherError.message("Profile is busy or changed")
+        }
+        return handle
+    }
+
     /// Stage a temporary `HOME` inside `<profile>/antigravity-cli/.login-home-<uuid>` with
     /// `.gemini/cache/antigravity-keyring-unavailable` so `AGY_CLI_CDE_AUTH_ACTION=login` writes
     /// `<stage>/.gemini/jetski-standalone-oauth-token` instead of touching the login keychain.
@@ -204,6 +285,8 @@ public final class CLILoginRun: @unchecked Sendable {
         guard profile.kind == .agy, !profile.isDefault else {
             throw SwitcherError.message("staging is only for named Antigravity CLI profiles")
         }
+        let folder = try lockFolder(profile)
+        defer { try? folder.close() }
         let root = (profile.path as NSString).deletingLastPathComponent
         if let p = CLIPath.problem(profile.path, root: root) { throw SwitcherError.message("\(profile.path): \(p)") }
         guard CLIProfiles.isRealDirectory(root), CLIProfiles.isRealDirectory(profile.path) else {
@@ -275,6 +358,8 @@ public final class CLILoginRun: @unchecked Sendable {
     /// via `renameat` (never copying) and remove `loginHome`. Throws when `succeeded` is true and the
     /// staged token cannot be verified and moved into place.
     public static func finalizeAgyLoginStaging(loginHome: String, for profile: CLIProfile, succeeded: Bool) throws {
+        let folder = try lockFolder(profile)
+        defer { try? folder.close() }
         defer { try? FileManager.default.removeItem(atPath: loginHome) }
         guard succeeded, profile.kind == .agy, !profile.isDefault else { return }
         let root = (profile.path as NSString).deletingLastPathComponent
@@ -314,17 +399,20 @@ public final class CLILoginRun: @unchecked Sendable {
         guard tokenFD >= 0 else {
             throw SwitcherError.message("Antigravity CLI finished without writing a sign-in token")
         }
+        defer { close(tokenFD) }
         var sst = stat()
         guard fstat(tokenFD, &sst) == 0, (sst.st_mode & S_IFMT) == S_IFREG else {
-            close(tokenFD)
             throw SwitcherError.message("staged Antigravity CLI token is not a regular file")
         }
-        guard fchmod(tokenFD, 0o600) == 0 else {
-            let err = POSIXError.current("setting permissions on staged Antigravity CLI token")
-            close(tokenFD)
-            throw err
+        let file = FileHandle(fileDescriptor: tokenFD, closeOnDealloc: false)
+        guard let data = try file.readToEnd(), let raw = String(data: data, encoding: .utf8),
+              let credential = AntigravityUsage.Credential(keyring: raw),
+              CLIProfiles.isUsableAgyCredential(credential) else {
+            throw SwitcherError.message("Antigravity CLI finished without a usable sign-in token")
         }
-        close(tokenFD)
+        guard fchmod(tokenFD, 0o600) == 0 else {
+            throw POSIXError.current("setting permissions on staged Antigravity CLI token")
+        }
 
         guard renameat(geminiFD, "jetski-standalone-oauth-token", cliFD, "antigravity-oauth-token") == 0 else {
             throw POSIXError.current("moving Antigravity CLI token into \(dest)")
@@ -389,8 +477,11 @@ public final class CLILoginRun: @unchecked Sendable {
             if self.drain() { h.readabilityHandler = nil }
         }
         do {
+            if isLoginRun, !profile.isDefault, profile.kind != .agy { loginFolder = try Self.lockFolder(profile) }
             try process.run()
         } catch {
+            try? loginFolder?.close()
+            loginFolder = nil
             out.fileHandleForReading.readabilityHandler = nil
             pipe = nil
             if let capture {
@@ -434,6 +525,8 @@ public final class CLILoginRun: @unchecked Sendable {
         let (stage, capture, input): (String?, CLIBrowserCapture.Session?, Pipe?) = lock.withLock {
             guard !finalized else { return (nil, nil, nil) }
             finalized = true
+            try? loginFolder?.close()
+            loginFolder = nil
             let s = agyLoginStage
             agyLoginStage = nil
             let c = browserCapture

@@ -41,6 +41,13 @@ enum Snapshot {
                 if let tab = fixture.settings, ProcessInfo.processInfo.environment["SWITCHER_SNAPSHOT_NATIVE"] != nil {
                     let url = out.appendingPathComponent("\(fixture.name)-native-\(lang).png")
                     try renderInWindow(SettingsPage(model: fixture.model, tab: tab, staged: fixture.page), to: url)
+                    if fixture.name == "21-settings-accounts" {
+                        for review in [false, true] {
+                            let name = review ? "cleanup-review" : "cleanup"
+                            try renderInWindow(ProfileCleanup(model: fixture.model, previewReview: review).background(Color(nsColor: .windowBackgroundColor)),
+                                               to: out.appendingPathComponent("\(name)-native-\(lang).png"))
+                        }
+                    }
                     print(url.path)
                 }
             }

@@ -273,6 +273,12 @@ public final class CLIProfiles {
 
     /// Point new processes at `profile`. Atomic; running sessions are not affected.
     public func setActive(_ profile: CLIProfile) throws {
+        let lock = try pointerLock(profile.kind)
+        defer { withExtendedLifetime(lock) {} }
+        try setActiveLocked(profile)
+    }
+
+    func setActiveLocked(_ profile: CLIProfile) throws {
         let line: String
         if profile.isDefault {
             line = "default"
@@ -281,10 +287,25 @@ public final class CLIProfiles {
             if let p = CLIPath.problem(profile.path, root: root) { throw SwitcherError.message("\(profile.path): \(p)") }
             guard Self.isRealDirectory(root) else { throw SwitcherError.message("\(root) is not a real folder") }
             guard Self.isRealDirectory(profile.path) else { throw SwitcherError.message("\(profile.path) is not a folder") }
+            if profile.kind == .agy { try prepareAgyProfile(profile) }
             line = profile.path
         }
         try FS.makePrivateDir(URL(fileURLWithPath: env.config, isDirectory: true))
         try FS.atomicWrite(Data((line + "\n").utf8), to: URL(fileURLWithPath: env.pointer(profile.kind)))
+    }
+
+    func pointerLock(_ kind: CLIKind) throws -> FileLock {
+        try FileLock(URL(fileURLWithPath: env.pointer(kind) + ".lock"), timeout: 2)
+    }
+
+    /// A named agy sign-in stays in its folder. Never replace the desktop keychain item.
+    public func activate(_ profile: CLIProfile, keychain: CLIKeychain) throws {
+        let lock = try pointerLock(profile.kind)
+        defer { withExtendedLifetime(lock) {} }
+        if profile.kind == .agy, !profile.isDefault, signIn(profile, keychain: keychain).state != .signedIn {
+            throw SwitcherError.message("\(profile.name) has no usable agy sign-in yet")
+        }
+        try setActiveLocked(profile)
     }
 
     /// The next profile after the active one, wrapping around.
@@ -335,6 +356,8 @@ public final class CLIProfiles {
             }
         }
         if kind == .claude && sharing == .all { try seedClaudeJSON(in: staging) }
+        let lock = try pointerLock(kind)
+        defer { withExtendedLifetime(lock) {} }
         try FS.move(staging, to: URL(fileURLWithPath: path))
         return profile
     }

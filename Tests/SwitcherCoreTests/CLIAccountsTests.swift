@@ -147,6 +147,10 @@ import Testing
         keychain.items["gemini/antigravity"] = "go-keyring-encoded:" + hex
         box.write(box.home + "/.gemini/jetski-standalone-oauth-token", box.json(["id_token_email": "fallback@example.com"]))
         #expect(profiles.identity(def, keychain: keychain)?.email == "fallback@example.com")
+        #expect(profiles.identity(def, keychain: keychain)?.accountKey == nil)
+        let withSubject = box.json(["token": ["refresh_token": "ref-def", "id_token": fakeJWT(["sub": "user-B"])]])
+        keychain.items["gemini/antigravity"] = "go-keyring-base64:" + Data(withSubject.utf8).base64EncodedString()
+        #expect(profiles.identity(def, keychain: keychain)?.accountKey == "sub:user-B")
 
         // Named profile reads its own file; fingerprint hashes refresh token without leaking secrets.
         let namedPayload = box.json(["token": ["access_token": "acc-work", "refresh_token": "ref-work-SECRET"]])

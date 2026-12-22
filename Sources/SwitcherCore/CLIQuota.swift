@@ -778,6 +778,9 @@ public enum CodexQuota {
             resetPasses = await fetchResetPasses(token: latestToken, accountID: accountID, http: http, now: now).passes
         }
 
+        guard self.accountID(profile, profiles: profiles, keychain: keychain) == accountID else {
+            throw CLIQuotaError.unavailable("Account changed during quota read; rerun.")
+        }
         return CLIQuota(windows: try windows(result), source: "codex app-server", observedAt: now,
                         plan: CLIProfiles.nonEmpty(account?["planType"]), resetPasses: resetPasses)
     }
@@ -1213,7 +1216,7 @@ public struct CLIQuotaCache {
         for p in profiles.list(.agy) {
             guard profiles.signIn(p, keychain: keychain).state == .signedIn,
                   let id = profiles.identity(p, keychain: keychain),
-                  let key = id.accountKey?.lowercased(), key.contains("@"),
+                  let key = id.accountKey?.lowercased(), key.contains("@"), !key.hasPrefix("sub:"),
                   let ag = byEmail[key],
                   let cliQuota = ag.asCLIQuota() else { continue }
             let fp = profiles.credentialFingerprint(p, keychain: keychain)

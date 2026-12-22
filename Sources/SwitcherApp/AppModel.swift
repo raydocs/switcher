@@ -323,7 +323,7 @@ final class AppModel {
     @ObservationIgnored private var appliedCLISeq: UInt64 = 0
     @ObservationIgnored private var cancel: CancelToken?
     @ObservationIgnored private var timer: Timer?
-    @ObservationIgnored private var isPreview = false
+    @ObservationIgnored private(set) var isPreview = false
     @ObservationIgnored private let cli: CLIProfiles
     @ObservationIgnored private let cliKeychain: CLIKeychain
     @ObservationIgnored private var cliQuotaErrors: [String: CLIQuotaError] = [:]
@@ -1042,6 +1042,8 @@ final class AppModel {
     private nonisolated static func readCLI(_ cli: CLIProfiles, _ keychain: CLIKeychain) -> [CLIBoard] {
         let cache = CLIQuotaCache(env: cli.env)
         let snapshot = cache.snapshot()
+        let original = Dictionary(CLIKind.allCases.flatMap { cli.list($0) }.compactMap(cli.cleanupIdentity)
+            .map { ($0.profile.path, $0) }, uniquingKeysWith: { first, _ in first })
         let groups = Dictionary(uniqueKeysWithValues: CLICommands.list(cli, keychain: keychain).map { ($0.cli, $0) })
         let now = Date()
         return CLIKind.allCases.compactMap { kind -> CLIBoard? in
@@ -1080,11 +1082,15 @@ final class AppModel {
                         quota?.unusedResetValidUntil = nil
                     }
                 }
+                let candidate = original[e.path].flatMap { identity in
+                    signIn == .out && cli.cleanupIdentity(identity.profile) == identity ? identity : nil
+                }
                 return CLIRow(kind: kind, number: e.number, name: e.name, alias: e.alias, isDefault: e.isDefault, isActive: e.active,
                               email: e.email, plan: e.plan ?? info?.quota?.plan, signIn: signIn,
                               loginCommand: commands[e.path] ?? "", launchCommand: launches[e.path] ?? "", quota: quota,
                               headroom: CLIUsage.headroom(quota, signedIn: good, now: now, lastActivity: activity, isActive: e.active, switchedAt: switchedAt),
                               accountKey: info?.accountKey, credentialFingerprint: info?.fingerprint,
+                              cleanupIdentity: candidate,
                               crossedResetAt: crossedResetAt)
             }
             rows = CLIBoard.markingBest(rows)
@@ -1119,7 +1125,6 @@ final class AppModel {
         queue.async {
             let result = Result {
                 let p = try Self.profile(cli, row.kind, row.name)
-                if p.kind == .agy, !p.isDefault { try cli.prepareAgyProfile(p) }
                 try cli.activate(p, keychain: keychain)
             }
             let boards = Self.readCLI(cli, keychain)
@@ -1842,7 +1847,7 @@ final class AppModel {
                                 continue
                             }
                             try? cache.store(q, for: p, accountKey: r.afterKey, credentialFingerprint: r.afterFP)
-                            if p.kind == .agy, let email = r.afterKey, email.contains("@") {
+                            if p.kind == .agy, let email = r.afterKey, email.contains("@"), !email.hasPrefix("sub:") {
                                 board.antigravityUsage.syncFromCLI(email: email, quota: q)
                                 agySynced = true
                             }
@@ -2098,7 +2103,7 @@ final class AppModel {
         let board = self.board
         let cliEnv = self.cli.env
         let name = sandbox.name
-        let bundled = Bundle.main.resourceURL?.appendingPathComponent("switcher").path
+        let bundled = Bundle.main.url(forAuxiliaryExecutable: "switcher-cli")?.path
         queue.async {
             let result = Result<URL, Error> {
                 // Ensure keyring-bypass markers and symlinks are current before Terminal starts.
@@ -2138,7 +2143,12 @@ final class AppModel {
         let name = sandbox.name
         let label = displaySandboxLabel(sandbox).title
         queue.async {
-            _ = try? board.sandboxes.agyEnvironment(for: name)
+            do {
+                _ = try board.sandboxes.agyEnvironment(for: name)
+            } catch {
+                Task { @MainActor in self.banner = Banner(kind: .error, text: error.localizedDescription) }
+                return
+            }
             let cmd = board.sandboxes.standaloneAgyCommand(for: name)
             Task { @MainActor in
                 self.copy(cmd)
@@ -2239,6 +2249,41 @@ final class AppModel {
 
     func remove(_ p: ProviderID, _ account: String) {
         edit { try $0.remove(p, account: account) }
+    }
+
+    func cleanUp(_ items: [CleanupItem], completion: @escaping @MainActor ([CleanupItem]) -> Void) {
+        guard !isPreview, !isBusy else { completion(items); return }
+        let board = self.board, cli = self.cli, keychain = cliKeychain
+        var reserved = Set<String>()
+        for item in items {
+            if case .terminal(let row) = item.target, row.signIn == .out, !row.isActive, !row.isDefault,
+               !cliReading.contains(row.kind), !cliStarting.contains(row.kind), !isCLIProfileBusy(row.kind, name: row.name) {
+                reserved.insert(row.id)
+            }
+        }
+        let ids = reserved
+        cliRemoving.formUnion(ids)
+        queue.async {
+            let failed = items.filter { item in
+                do {
+                    switch item.target {
+                    case let .desktop(provider, row):
+                        try board.remove(provider, account: row.id, lockTimeout: 0, expected: row)
+                    case let .terminal(row):
+                        guard ids.contains(row.id), let identity = row.cleanupIdentity else { return true }
+                        try cli.removeInactive(identity, keychain: keychain)
+                    }
+                    return false
+                } catch { return true }
+            }
+            Task { @MainActor in
+                self.cliRemoving.subtract(ids)
+                for id in ids { self.clearCLIQuotaState(id, clearAttempt: true) }
+                self.refresh()
+                self.refreshCLI()
+                completion(failed)
+            }
+        }
     }
 
     func importCCSame() {

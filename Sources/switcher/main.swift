@@ -126,6 +126,9 @@ func signIn(_ profile: CLIProfile, env: CLIEnv, profiles: CLIProfiles, keychain:
     guard let real = resolveRealBinary(kind, env: env) else {
         fail("no real \(kind.command) found on PATH; sign in later with:\n  \(kind.loginCommand(profile))")
     }
+    let loginFolder: FileHandle?
+    do { loginFolder = profile.isDefault || kind == .agy ? nil : try CLILoginRun.lockFolder(profile) }
+    catch { fail(error.localizedDescription) }
     let beforeFP = profiles.credentialFingerprint(profile, keychain: keychain)
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: real)
@@ -199,6 +202,7 @@ func signIn(_ profile: CLIProfile, env: CLIEnv, profiles: CLIProfiles, keychain:
         fail("cannot run \(real): \(error.localizedDescription)")
     }
     proc.waitUntilExit()
+    try? loginFolder?.close()
     stopWatch.stop()
     watchDone.wait()
     browserCapture?.cleanup()
@@ -244,7 +248,6 @@ func signIn(_ profile: CLIProfile, env: CLIEnv, profiles: CLIProfiles, keychain:
     }
     if use {
         do {
-            if kind == .agy, !profile.isDefault { try profiles.prepareAgyProfile(profile) }
             try profiles.activate(profile, keychain: keychain)
         } catch { fail(error.localizedDescription) }
         print("New \(kind.command) sessions now use \(label.isEmpty ? profile.name : who?.email ?? profile.name). Back: `switcher cli use \(kind.command) default`.")
@@ -291,7 +294,6 @@ func runCLI(_ args: [String]) -> Never {
                 guard let next = profiles.next(kind) else { fail("no other \(kind.displayName) profile yet: `switcher cli add \(kind.command) <name>`") }
                 target = next
             }
-            if kind == .agy, !target.isDefault { try profiles.prepareAgyProfile(target) }
             try profiles.activate(target, keychain: keychain)
             let email = profiles.identity(target, keychain: keychain)?.email
             print("New \(kind.command) processes now use \(target.name) (\(email ?? "no sign-in yet")). Sessions already running keep their account.")
@@ -549,6 +551,7 @@ func runCLIUsage(_ args: [String]) async -> Never {
         for p in profiles.list(kind) {
             let id = profiles.identity(p, keychain: keychain)
             let accountKey = id?.accountKey
+            var beforeFP = accountKey == nil ? profiles.credentialFingerprint(p, keychain: keychain) : nil
             let head = "  \(p.name)\(id?.email.map { " (\($0))" } ?? "")"
             func read() async throws -> CLIQuota {
                 switch kind {
@@ -571,12 +574,17 @@ func runCLIUsage(_ args: [String]) async -> Never {
                     ) {
                         throw renewErr
                     }
+                    if accountKey == nil { beforeFP = profiles.credentialFingerprint(p, keychain: keychain) }
                     q = try await read()
                 }
-                let updatedKey = profiles.identity(p, keychain: keychain)?.accountKey ?? accountKey
-                let updatedFP = profiles.credentialFingerprint(p, keychain: keychain)
-                try? cache.store(q, for: p, accountKey: updatedKey, credentialFingerprint: updatedFP)
-                if kind == .agy, let email = updatedKey, email.contains("@") {
+                let updatedKey = profiles.identity(p, keychain: keychain)?.accountKey
+                guard updatedKey == accountKey,
+                      let updatedFP = profiles.credentialFingerprint(p, keychain: keychain),
+                      accountKey != nil || beforeFP == updatedFP else {
+                    throw CLIQuotaError.unavailable("Account changed during quota read; rerun.")
+                }
+                try? cache.store(q, for: p, accountKey: accountKey, credentialFingerprint: updatedFP)
+                if kind == .agy, let email = accountKey, email.contains("@"), !email.hasPrefix("sub:") {
                     AntigravityUsage(env: Env(home: URL(fileURLWithPath: env.home))).syncFromCLI(email: email, quota: q)
                 }
                 say(head + "  [\(q.source)]")
@@ -589,8 +597,10 @@ func runCLIUsage(_ args: [String]) async -> Never {
             } catch {
                 errors[p.id] = error.localizedDescription
                 say(head + "  ! \(error.localizedDescription)\(error as? CLIQuotaError == .signInExpired && kind == .claude ? " (try --renew)" : "")")
-                if let old = cache.quota(for: p, accountKey: profiles.identity(p, keychain: keychain)?.accountKey,
-                                         credentialFingerprint: profiles.credentialFingerprint(p, keychain: keychain)) {
+                if profiles.identity(p, keychain: keychain)?.accountKey == accountKey,
+                   let fp = profiles.credentialFingerprint(p, keychain: keychain),
+                   accountKey != nil || beforeFP == fp,
+                   let old = cache.quota(for: p, accountKey: accountKey, credentialFingerprint: fp) {
                     let resetSuffix = formatResets(old, kind: kind, now: Date(), fmt: fmt).map { "; \($0)" } ?? ""
                     say("    last read \(ago(old.observedAt)): " + old.windows.map { "\($0.label) \(Int($0.usedPercent.rounded()))%" }.joined(separator: ", ") + resetSuffix)
                 }

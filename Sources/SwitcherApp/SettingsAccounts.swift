@@ -11,6 +11,7 @@ struct AccountsSettings: View {
     @State private var dragging: String?
     @State private var dropTarget: String?
     @State private var creatingSandbox = false
+    @State private var organizing = false
 
     init(model: AppModel, staged: SettingsPage.Staged = .init()) {
         self.model = model
@@ -26,6 +27,15 @@ struct AccountsSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Metrics.settingsGap) {
+            HStack {
+                Text(L.t("Find and remove unused accounts", "查找并移除不用的账号"))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button { organizing = true } label: {
+                    Label(L.t("Manage accounts…", "整理账号…"), systemImage: "checklist")
+                }
+            }
+            .sheet(isPresented: $organizing) { ProfileCleanup(model: model) }
             if let found = model.ccSame {
                 CCSameOffer(found: found, importNow: model.importCCSame, dismiss: nil)
             }

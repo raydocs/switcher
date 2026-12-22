@@ -630,8 +630,8 @@ struct AboutSettings: View {
                               text: L.t("Claude Code and Codex each keep their own profile folder; switching only rewrites a local pointer for new terminal sessions.",
                                         "Claude Code 和 Codex 各自保留独立配置文件夹，切换只改写本地指针，只对新终端会话生效。"))
                         Point(symbol: "gauge.with.dots.needle.33percent", lead: L.t("Quotas come directly from each provider. ", "配额直接向各官方服务读取。"),
-                              text: L.t("Antigravity asks Google, Claude Code asks Anthropic's usage endpoint using its own token, and Codex reads through codex app-server. Switcher never refreshes tokens on its own.",
-                                        "Antigravity 向 Google 查询，Claude Code 用自身令牌请求官方用量接口，Codex 通过本地 codex app-server 读取。Switcher 从不擅自刷新令牌。"))
+                              text: L.t("Antigravity queries Google, Claude Code queries Anthropic and Codex uses codex app-server. Switcher may run Claude Code to renew an expired access token.",
+                                        "Antigravity 向 Google 查询，Claude Code 向 Anthropic 查询，Codex 通过本地 codex app-server 读取。访问令牌过期时，Switcher 可能调用 Claude Code 自动续期。"))
                     }
                     .padding(Metrics.cardPad)
                 }

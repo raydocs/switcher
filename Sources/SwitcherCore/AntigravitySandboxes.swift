@@ -793,6 +793,8 @@ public final class AntigravitySandboxes: @unchecked Sendable {
 
         var out = base
         out["HOME"] = homeDir(name).path
+        out[CLIKind.agy.envVar] = homeDir(name).appendingPathComponent(".gemini").path
+        out["SWITCHER_BYPASS"] = "1"
         out["WSL_INTEROP"] = "1"
         out["SSH_CONNECTION"] = Self.sshConnectionValue
         out["SSH_CLIENT"] = Self.sshClientValue
@@ -808,7 +810,7 @@ public final class AntigravitySandboxes: @unchecked Sendable {
         let sshConn = shellQuote(Self.sshConnectionValue)
         let sshClient = shellQuote(Self.sshClientValue)
         let sb = shellQuote(name)
-        return "HOME=\(home) WSL_INTEROP=1 SSH_CONNECTION=\(sshConn) SSH_CLIENT=\(sshClient) \(Proc.sandboxEnvKey)=\(sb) \(Proc.sandboxRoleEnvKey)=cli agy"
+        return "/usr/bin/env HOME=\(home) \(CLIKind.agy.envVar)=\(home)/.gemini SWITCHER_BYPASS=1 AGY_SWAP_SKIP_SYNC=1 WSL_INTEROP=1 SSH_CONNECTION=\(sshConn) SSH_CLIENT=\(sshClient) \(Proc.sandboxEnvKey)=\(sb) \(Proc.sandboxRoleEnvKey)=cli agy"
     }
 
     /// Most recent launch log file for `name`, if any.

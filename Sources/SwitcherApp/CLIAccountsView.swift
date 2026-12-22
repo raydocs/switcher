@@ -48,6 +48,7 @@ struct CLIRow: Equatable, Identifiable {
     /// Non-secret account identifier and credential digest for clearing stale quota errors.
     var accountKey: String? = nil
     var credentialFingerprint: String? = nil
+    var cleanupIdentity: CLIProfiles.CleanupIdentity? = nil
     /// Latest window `resetsAt` crossed since `quota.observedAt`, once `resetGrace` elapsed.
     var crossedResetAt: Date? = nil
 
