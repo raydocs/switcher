@@ -25,6 +25,9 @@ struct MenuView: View {
     @State private var searching: Bool
     @AppStorage("ccSameOfferDismissed") private var ccSameDismissed = false
     @Environment(\.staticRender) private var staticRender
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(model: AppModel, staged: Staged = Staged()) {
         self.model = model
@@ -51,18 +54,21 @@ struct MenuView: View {
                             Image(systemName: "magnifyingglass")
                             Text(QuickSearch.prompt)
                             Spacer()
-                            Text("⌘K").font(.callout).padding(.horizontal, 5).padding(.vertical, 2)
-                                .background(Fill.card, in: RoundedRectangle(cornerRadius: 4))
+                            Text("⌘K").font(.callout.weight(.medium))
                         }
                         .font(.system(size: 15))
                         .padding(.horizontal, Metrics.rowH)
                         .frame(height: 30)
                     }
-                    .buttonStyle(QuietButtonStyle())
+                    .foregroundStyle(.secondary)
+                    .buttonStyle(LibraryButton())
                     .keyboardShortcut("k", modifiers: .command)
                     .disabled(busy || editing)
-                    ToolTabs(model: model)
-                        .inert(busy)
+                    if tab == .overview {
+                        Divider()
+                    } else {
+                        ToolTabs(model: model).inert(busy)
+                    }
                 }
                 if let job = model.job {
                     SwitchProgress(job: job, cancel: model.cancelSwitch)
@@ -80,11 +86,17 @@ struct MenuView: View {
                 }
             }
             .padding(Metrics.pad)
-            Divider()
+            Divider().padding(.horizontal, Metrics.pad)
             Footer(model: model)
                 .inert(busy)
         }
         .frame(width: Metrics.width)
+        .background {
+            // Leave the popover's native material visible beneath a neutral wash.
+            let surface = scheme == .dark ? Color(red: 0.105, green: 0.11, blue: 0.125) : .white
+            surface.opacity(reduceTransparency ? 1 : 0.78)
+        }
+        .transaction { if reduceMotion { $0.disablesAnimations = true; $0.animation = nil } }
         .background { if !staticRender && !searching && !editing { shortcuts } }
         .onDisappear {
             searching = false
@@ -125,7 +137,7 @@ struct MenuView: View {
     @ViewBuilder private var activeContent: some View {
         switch tab {
         case .overview:
-            singleScroll { OverviewSection(model: model) }
+            OverviewSection(model: model)
                 .inert(busy)
         case .claude:
             desktopContent(.claude)
@@ -466,7 +478,6 @@ extension ProviderID {
 /// Give longer tool names their natural width instead of truncating them to equal segments.
 struct ToolTabs: View {
     let model: AppModel
-    @State private var hovered: MenuTab?
 
     var body: some View {
         let tabs = model.visibleTabs
@@ -547,8 +558,8 @@ struct ToolTabs: View {
             VStack(spacing: 2) {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: tab.symbol)
-                        .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? Color.accentColor : .secondary)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(selected ? Color.libraryAccent : .secondary)
                         .frame(height: 16)
                     if let dot {
                         Circle()
@@ -558,8 +569,8 @@ struct ToolTabs: View {
                     }
                 }
                 Text(tab.title)
-                    .font(.caption.weight(selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? Color.accentColor : .secondary)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(selected ? Color.libraryAccent : .secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }
@@ -568,16 +579,12 @@ struct ToolTabs: View {
             .padding(.top, 3)
             .padding(.bottom, 7)
             .frame(maxWidth: .infinity)
-            .background(hovered == tab ? Fill.hover : .clear, in: RoundedRectangle(cornerRadius: 6))
             .overlay(alignment: .bottom) {
-                if selected { Capsule().fill(Color.accentColor).frame(height: 2).padding(.horizontal, 4) }
+                if selected { Capsule().fill(Color.libraryAccent).frame(height: 2).padding(.horizontal, 4) }
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { inside in
-            if inside { hovered = tab } else if hovered == tab { hovered = nil }
-        }
+        .buttonStyle(LibraryButton())
         .help(tabHelp(tab))
         .accessibilityLabel(tabHelp(tab))
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -596,111 +603,83 @@ struct OverviewSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                Text(L.t("All tools", "全部工具"))
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(L.t("Click a tool to switch", "点击进入切换"))
-                    .font(.subheadline)
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, Metrics.rowH)
-
             if needsInstall {
                 CLIShimInstallNotice(model: model)
             }
 
-            VStack(spacing: 4) {
+            Text(L.t("Current accounts", "正在使用"))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, Metrics.rowH)
+
+            VStack(spacing: 0) {
                 ForEach(Array(model.visibleTools.enumerated()), id: \.element.id) { index, tool in
-                    OverviewToolCard(model: model, tool: tool, index: index)
+                    OverviewToolRow(model: model, tool: tool, index: index)
                 }
             }
         }
     }
 }
 
-private struct OverviewToolCard: View {
+private struct OverviewToolRow: View {
     let model: AppModel
     let tool: ToolID
     let index: Int
-    @State private var hovering = false
 
     var body: some View {
+        let quota = quotaUsed
+        let details = helpText
         Button {
             model.selectedTab = MenuTab(tool)
         } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 8) {
-                    Image(systemName: tool.symbol)
-                        .font(.body.weight(.medium))
+            HStack(spacing: 10) {
+                ToolMark(tool: tool).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(tool.displayName).font(.system(size: 14, weight: .semibold))
+                    Text(activeAccountLine)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
-                        .frame(width: 22)
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 5) {
-                            Text(tool.displayName)
-                                .font(.body.weight(.semibold))
-                            statusTag
-                        }
-                        Text(activeAccountLine)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    Spacer(minLength: 4)
-                    if let bestHint {
-                        HStack(spacing: 3) {
-                            Image(systemName: "arrow.right.circle.fill").foregroundStyle(.green)
-                            Text(bestHint)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
-                        .font(.caption.weight(.medium))
-                        .frame(maxWidth: 96, alignment: .trailing)
-                    } else if index < 9 {
-                        Text("⌘\(index + 1)")
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(.tertiary)
-                    }
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
+                        .truncationMode(.middle)
                 }
-                if let meter = summaryMeters {
-                    meter
-                        .padding(.leading, 30)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if let kind = tool.cliKind, let board = model.cliBoard(kind), board.commandFound && !board.shimInstalled {
+                    Text(L.t("Setup needed", "未设置")).foregroundStyle(.orange)
+                } else if let quota {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(quotaText(quota))
+                            .font(.callout.weight(.medium)).monospacedDigit()
+                            .foregroundStyle(quota >= 100 ? Color.red : (Double(quota) >= CLIUsage.lowAt ? .orange : .libraryAccent))
+                        if tool == .claude {
+                            Text(L.t("CLI reference", "CLI 参考")).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .fixedSize()
                 }
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
             }
+            .lineLimit(1)
             .padding(.horizontal, Metrics.rowH)
-            .padding(.vertical, Metrics.rowV)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(hovering ? Fill.hover : Fill.card, in: RoundedRectangle(cornerRadius: Metrics.radius, style: .continuous))
-            .contentShape(Rectangle())
+            .frame(height: 54)
         }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
+        .buttonStyle(LibraryButton())
+        .help(details)
+        .accessibilityHint(details)
     }
 
-    @ViewBuilder private var statusTag: some View {
-        if let p = tool.desktopProvider, let b = model.board(p) {
-            if !b.installed {
-                Tag(text: L.t("Not installed", "未安装"))
-            } else {
-                StatusDot(running: b.running || (p == .antigravity && model.runningSandboxCount > 0))
-                if p == .antigravity && model.runningSandboxCount > 0 {
-                    Tag(text: L.t("+\(model.runningSandboxCount) parallel", "+\(model.runningSandboxCount) 并行"))
-                }
+    private var helpText: String {
+        var parts = ["\(tool.displayName)  ⌘\(index + 1)", activeAccountLine]
+        if let p = tool.desktopProvider, let b = model.board(p), b.installed {
+            parts.append(b.running ? L.t("Running", "运行中") : L.t("Not running", "未运行"))
+            if p == .antigravity && model.runningSandboxCount > 0 {
+                parts.append(L.t("+\(model.runningSandboxCount) parallel", "+\(model.runningSandboxCount) 并行"))
             }
-        } else if let k = tool.cliKind, let b = model.cliBoard(k) {
-            if !b.shimInstalled && b.commandFound {
-                Tag(text: L.t("Setup needed", "未设置"))
-            } else if let plan = b.active?.plan, !plan.isEmpty {
-                Tag(text: plan.prefix(1).uppercased() + plan.dropFirst())
-            }
+        } else if let kind = tool.cliKind, let plan = model.cliBoard(kind)?.active?.plan, !plan.isEmpty {
+            parts.append(model.visibleText(plan))
         }
+        if let bestHint { parts.append(L.t("Recommended: \(bestHint)", "推荐：\(bestHint)")) }
+        return parts.joined(separator: " · ")
     }
 
     private var activeAccountLine: String {
@@ -708,14 +687,12 @@ private struct OverviewToolCard: View {
             guard let b = model.board(p) else { return L.t("Reading…", "读取中…") }
             if !b.installed { return L.t("Not installed", "未安装") }
             guard let row = b.currentRow else { return L.t("Signed out", "未登录") }
-            let d = model.displayLabel(row.slot)
-            return d.subtitle.map { "\(d.title) · \($0)" } ?? d.title
+            return model.displayTabLabel(row.slot)
         }
         if let k = tool.cliKind {
             guard let b = model.cliBoard(k), let active = b.active else { return L.t("Signed out", "未登录") }
             if active.signIn == .out { return L.t("Not signed in", "未登录") }
-            let d = model.displayCLILabel(active)
-            return d.subtitle.map { "\(d.title) · \($0)" } ?? d.title
+            return model.displayCLIActiveLabel(active)
         }
         return ""
     }
@@ -734,55 +711,24 @@ private struct OverviewToolCard: View {
         return nil
     }
 
-    private var summaryMeters: AnyView? {
+    private func quotaText(_ used: Int) -> String {
         let mode = model.quotaDisplayMode
-        if tool == .antigravity, let q = model.board(.antigravity)?.currentRow?.quota {
-            let g5 = q.bucket(.gemini5h), gw = q.bucket(.geminiWeekly)
-            let c5 = q.bucket(.claude5h), cw = q.bucket(.claudeWeekly)
-            let tightestPair: (String, QuotaBucket?, QuotaBucket?) = {
-                let gMax = max(g5?.used ?? -1, gw?.used ?? -1)
-                let cMax = max(c5?.used ?? -1, cw?.used ?? -1)
-                return cMax > gMax ? ("Claude", c5, cw) : ("Gemini", g5, gw)
-            }()
-            return AnyView(
-                HStack(spacing: 8) {
-                    Text(tightestPair.0)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 38, alignment: .leading)
-                        .padding(.trailing, -4)
-                    UsageMeter(title: L.fiveHour, name: "\(tightestPair.0) \(L.fiveHour)", percent: tightestPair.1?.used, mode: mode)
-                    UsageMeter(title: L.week, name: "\(tightestPair.0) \(L.week)", percent: tightestPair.2?.used,
-                               pace: tightestPair.2?.pace().map { Int($0.rounded()) }, mode: mode)
-                    Spacer(minLength: 0)
-                }
-            )
+        let percent = mode.shownPercent(used: used)
+        return mode == .used ? L.t("\(percent)% used", "已用 \(percent)%") : L.t("\(percent)% left", "剩余 \(percent)%")
+    }
+
+    private var quotaUsed: Int? {
+        if tool == .antigravity {
+            return model.board(.antigravity)?.currentRow?.quota?.tightest()?.used
         }
         if tool == .claude,
            let email = model.board(.claude)?.currentRow?.slot.email,
            let q = model.matchingCLIQuota(forDesktopEmail: email) {
-            return AnyView(ClaudeCLIReferenceLine(quota: q, mode: mode))
+            return CLIUsage.headroom(q, signedIn: true, now: Date(), lastActivity: nil)
+                .tightest.map { Int($0.usedPercent.rounded()) }
         }
-        if let k = tool.cliKind,
-           let active = model.cliBoard(k)?.active,
-           active.signIn.isGood,
-           let q = active.quota {
-            let main = ["5h", "week"].compactMap { lbl in q.windows.first { $0.label == lbl } }
-            let shown = main.isEmpty ? Array(q.windows.prefix(2)) : main
-            guard !shown.isEmpty else { return nil }
-            return AnyView(
-                HStack(spacing: 8) {
-                    ForEach(shown, id: \.label) { w in
-                        let pace = (w.label == "week" || CLIUsage.duration(w) == 7 * 86400)
-                            ? CLIUsage.pace(w, now: Date()).map { Int($0.rounded()) } : nil
-                        UsageMeter(title: L.cliWindow(w.label), name: "\(k.displayName) \(L.cliWindow(w.label))",
-                                   percent: Int(w.usedPercent.rounded()), pace: pace, mode: mode)
-                    }
-                    Spacer(minLength: 0)
-                }
-            )
-        }
-        return nil
+        guard let kind = tool.cliKind, let active = model.cliBoard(kind)?.active, active.signIn.isGood else { return nil }
+        return active.headroom.tightest.map { Int($0.usedPercent.rounded()) }
     }
 }
 
@@ -1006,8 +952,11 @@ struct Footer: View {
                 AccountWindow.show(model, settings: openSettings)
             } label: {
                 Label(L.t("Manage Accounts", "管理账号"), systemImage: "person.2")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(Color.libraryAccent)
+                    .padding(.horizontal, Metrics.rowH)
+                    .frame(height: 28)
             }
-            .buttonStyle(SoftButtonStyle(kind: .tinted, compact: true))
             Spacer()
             Button {
                 model.refreshAllNow()
@@ -1027,9 +976,9 @@ struct Footer: View {
                 model.hideEmails.toggle()
             } label: {
                 Image(systemName: model.hideEmails ? "eye.slash" : "eye")
+                    .foregroundStyle(model.hideEmails ? Color.libraryAccent : .primary)
                     .frame(width: 24, height: 24)
             }
-            .buttonStyle(QuietButtonStyle(tinted: model.hideEmails))
             .help(model.hideEmails
                 ? L.t("Show email addresses", "显示邮箱地址")
                 : L.t("Hide email addresses for screenshots or screen sharing", "隐藏邮箱地址（便于录屏或共享屏幕）"))
@@ -1051,8 +1000,8 @@ struct Footer: View {
             .help(L.t("Quit Switcher (⌘Q)", "退出 Switcher (⌘Q)"))
             .accessibilityLabel(L.t("Quit Switcher", "退出 Switcher"))
         }
-        .buttonStyle(QuietButtonStyle())
-        .font(.callout)
+        .buttonStyle(LibraryButton())
+        .font(.body)
         .padding(.horizontal, Metrics.pad)
         .padding(.vertical, 9)
     }

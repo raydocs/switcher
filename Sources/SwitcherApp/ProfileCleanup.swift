@@ -33,12 +33,16 @@ struct CleanupItem: Identifiable {
 }
 
 extension AppModel {
-    func cleanupLabel(_ item: CleanupItem) -> (title: String, detail: String) {
+    func cleanupLabel(_ item: CleanupItem, includeApp: Bool = true) -> (title: String, detail: String) {
         let label = switch item.target {
         case let .desktop(_, row): displayLabel(row.slot)
         case let .terminal(row): displayCLILabel(row)
         }
-        return (label.title, [item.app, label.subtitle].compactMap { $0 }.joined(separator: " · "))
+        let number = switch item.target {
+        case let .desktop(_, row): row.slot.number
+        case let .terminal(row): row.number
+        }
+        return (label.title, [includeApp ? item.app : "#\(number)", label.subtitle].compactMap { $0 }.joined(separator: " · "))
     }
 
     var cleanupItems: [CleanupItem] {
